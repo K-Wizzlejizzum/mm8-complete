@@ -16,27 +16,28 @@ A fan project that turns **Mega Man 8 (USA, PlayStation, SLUS-00453)** into the 
 8. Port Saturn's water effects - **100% Complete**
 9. Review the sound effects and voice lines that differ between the Saturn and PSX versions and port the Saturn's where appropriate - **100% Complete**
 10. Port all Saturn versions of music - **100% Complete**
-11. Add ways to toggle all versions of Saturn music in game - **In Progress**
-12. Reassess the remaining color differences between the Saturn and PSX versions once all other Saturn porting is complete - **Not Started**
+11. Add ways to toggle all versions of Saturn music in game - **100% Complete**
+12. Reassess the remaining color differences between the Saturn and PSX versions once all other Saturn porting is complete - **100% Complete**
+13. Add ability to switch between the Saturn and PSX enemy layouts - **100% Complete**
 
 ### Post-Release (Japanese Content Added)
 
-13. Add the Battle & Chase and Super Adventure Rockman adverts that were present in the Japanese PSX version - **Not Started**
-14. Assess feasibility to choose between Japanese intro, logo, and audio (with subtitles) and English intro, logo, and audio, effectively creating an "Undub" - **Not Started**
-15. Assess feasibility to include a choice between standard subtitles and SDH for the undub - **Not Started**
+14. Add the Battle & Chase and Super Adventure Rockman adverts that were present in the Japanese PSX version - **Not Started**
+15. Assess feasibility to choose between Japanese intro, logo, and audio (with subtitles) and English intro, logo, and audio, effectively creating an "Undub" - **Not Started**
+16. Assess feasibility to include a choice between standard subtitles and SDH for the undub - **Not Started**
 
 ### Post-Release (Quality of Life Changes)
 
-16. Review HUD transparency - **Not Started**
-17. Overhaul the bolt/shop system to allow for all items to be purchased in a single playthrough - **Not Started**
-18. Assess the need for a full re-translation - **Not Started**
-19. Fix any grammatical issues with the dialogue - **Not Started**
+17. Review HUD transparency - **Not Started**
+18. Overhaul the bolt/shop system to allow for all items to be purchased in a single playthrough - **Not Started**
+19. Assess the need for a full re-translation - **Not Started**
+20. Fix any grammatical issues with the dialogue - **Not Started**
 
 ### Post-Release (Cleanup & Optimizations)
 
-20. Assess feasibility of improving selection response time, screen transition time, and load time - **Not Started**
-21. Assess feasibility of Mac and Linux versions of the builder - **Not Started**
-22. Add a license so others can fork and modify the builder - **Not Started**
+21. Assess feasibility of improving selection response time, screen transition time, and load time - **Not Started**
+22. Assess feasibility of Mac and Linux versions of the builder - **Not Started**
+23. Add a license so others can fork and modify the builder - **Not Started**
 
 ## How to use
 
@@ -82,7 +83,7 @@ This repository holds only original work:
 - `tools/mm8tool.py`: the builder that ports the Saturn content and builds the PSX image from your discs (usage in its docstring)
 - `tools/helper_map.txt`: the Saturn → PSX function map the builder reads
 
-It contains no copyrighted material: no game data, no game code and no patches. The builder reads everything it needs from your own discs (US PlayStation and US Saturn; the Japanese option will need the Japanese discs) and builds the PSX image on your machine. Don't share the images it makes.
+It contains no copyrighted material: no game data, no game code and no patches. The builder reads everything it needs from your own discs (US PlayStation and US Saturn) and builds the PSX image on your machine. Don't share the images it makes.
 
 Commit messages start with `[built]` (built and checked headlessly), `[verified]` (tested in an emulator or on real hardware) or `[docs]`. A `[verified]` commit marks each tested milestone.
 

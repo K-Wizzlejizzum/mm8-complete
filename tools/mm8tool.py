@@ -53,7 +53,7 @@ def raw_to_iso(src, dst):
         elif head[16 * 2352 + 24 + 1:16 * 2352 + 24 + 6] == b'CD001':
             off, kind = 24, 'psx'             # MODE2/2352 form 1
         else:
-            raise SystemExit(f'{src}: unrecognised raw track')
+            raise SystemExit(f'{src}: unrecognized raw track')
         import numpy as np
         with open(src, 'rb') as f, open(dst, 'wb') as o:
             while True:
@@ -69,6 +69,7 @@ def raw_to_iso(src, dst):
     return kind
 
 def extract_iso(iso_path, outdir):
+    """Extract every file of an ISO image into outdir, preserving the directory layout."""
     import pycdlib
     iso = pycdlib.PyCdlib(); iso.open(iso_path)
     n = 0
@@ -97,9 +98,13 @@ def unpac_bytes(d):
     return out
 
 @functools.lru_cache(maxsize=None)
-def _file(path): return open(path, 'rb').read()
+def _file(path):
+    """Return the full contents of a file as bytes."""
+    return open(path, 'rb').read()
 
-def unpac(path): return unpac_bytes(_file(path))
+def unpac(path):
+    """Parse a PAC file from disk into its chunk list (see unpac_bytes)."""
+    return unpac_bytes(_file(path))
 
 def pac_chunks(side, name):
     """{type: bytes} of a stage/bank PAC from the extracted workspace (file reads are cached)."""
@@ -136,8 +141,12 @@ def placement_terminator(chunk):
         if chunk[i + 3] == 0xFF: return i
     raise ValueError('no terminator')
 
-def md5(path): return hashlib.md5(open(path, 'rb').read()).hexdigest()
-def md5_bytes(b): return hashlib.md5(b).hexdigest()
+def md5(path):
+    """Return the MD5 hex digest of a file."""
+    return hashlib.md5(open(path, 'rb').read()).hexdigest()
+def md5_bytes(b):
+    """Return the MD5 hex digest of a bytes object."""
+    return hashlib.md5(b).hexdigest()
 
 # ----------------------------------------------------------------- build cache
 # The release builds the image and then checks it in the same run. check_build rebuilds the music banks, the bonus
@@ -146,24 +155,41 @@ def md5_bytes(b): return hashlib.md5(b).hexdigest()
 # independent rebuild.
 _MEMO = None
 
+def _memo_key(v):
+    """A hashable stand-in for an argument value (dicts, lists and sets become sorted tuples) for _memo's key."""
+    if isinstance(v, dict): return ('dict',) + tuple(sorted(((_memo_key(k), _memo_key(x)) for k, x in v.items()), key=repr))
+    if isinstance(v, (list, tuple)): return (type(v).__name__,) + tuple(_memo_key(x) for x in v)
+    if isinstance(v, (set, frozenset)): return ('set',) + tuple(sorted((_memo_key(x) for x in v), key=repr))
+    return v
+
 def _memo(fn):
+    """Decorator: cache a function's results by argument (ignoring workdir) while a build_cache context is active."""
     import inspect
     sig = inspect.signature(fn)
+    def key_of(args, kw):
+        ba = sig.bind(*args, **kw); ba.apply_defaults()
+        return (fn.__name__,) + tuple(_memo_key(v) for k, v in ba.arguments.items() if k != 'workdir')
     @functools.wraps(fn)
     def w(*args, **kw):
         if _MEMO is None: return fn(*args, **kw)
         import copy
-        ba = sig.bind(*args, **kw); ba.apply_defaults()
-        key = (fn.__name__,) + tuple(v for k, v in ba.arguments.items() if k != 'workdir')
+        key = key_of(args, kw)
         if key not in _MEMO: _MEMO[key] = fn(*args, **kw)
         return copy.deepcopy(_MEMO[key])
+    w.memo_key = key_of
     return w
+
+def _memo_store(w, result, *args, **kw):
+    """Put a result computed elsewhere (a worker process) into the build_cache as the result of w(*args, **kw)."""
+    if _MEMO is not None: _MEMO[w.memo_key(args, kw)] = result
 
 class build_cache:
     def __enter__(self):
+        """Start the build-wide memo cache."""
         global _MEMO
         _MEMO = {}
-    def __exit__(self, *exc):
+    def __exit__(self, *_):
+        """Drop the build-wide memo cache."""
         global _MEMO
         _MEMO = None
 
@@ -198,8 +224,8 @@ def _ecc_tables():
     return _ECC_TABLES
 
 def fix_m2f1_many(sectors):
-    """EDC + ECC of many raw Mode 2 Form 1 sectors at once (numpy; same bytes as the ECMA-130 loops _edc /
-    _ecc_part). `sectors` = list of 2352-byte strings; returns a list of fixed bytes."""
+    """EDC + ECC of many raw Mode 2 Form 1 sectors at once (numpy; the same bytes as the ECMA-130
+    per-sector EDC / ECC loops). `sectors` = list of 2352-byte strings; returns a list of fixed bytes."""
     import numpy as np
     if not sectors: return []
     T, F, B, IP, IQ = _ecc_tables()
@@ -221,6 +247,7 @@ class RawDisc:
     """Raw MODE2/2352 track 1 image held in memory (PSX: user data at +24). LBA n = sector n of the file."""
     UD = 24
     def __init__(self, path):
+        """Load a raw 2352-byte-sector disc image into memory and start with no touched sectors."""
         self.d = bytearray(os.path.getsize(path))
         with open(path, 'rb') as f: f.readinto(self.d)
         self.touched = set(); self.free = PSX_FREE_LBA
@@ -238,11 +265,13 @@ class RawDisc:
             n = min(2048 - so, len(data) - p); o = sec * 2352 + self.UD + so
             self.d[o:o + n] = data[p:p + n]; self.touched.add(sec); p += n
     def finish(self):
+        """Recompute EDC/ECC for every touched sector (all must be Form 1) and write them back into the image."""
         secs = sorted(self.touched)
         raw = [bytes(self.d[sec * 2352:(sec + 1) * 2352]) for sec in secs]
         for sec, r in zip(secs, raw): assert r[18] & 0x20 == 0, f'sector {sec} is not Form 1'
         for sec, r in zip(secs, fix_m2f1_many(raw)): self.d[sec * 2352:(sec + 1) * 2352] = r
     def save(self, path):
+        """Finish the touched sectors and write the image to path."""
         self.finish(); open(path, 'wb').write(self.d)
     def iso_record(self, path):
         """(record_lba, record_offset_in_sector, extent, size) of an ISO9660 file, e.g. 'OVL/STAGE08.BIN'."""
@@ -261,14 +290,23 @@ class RawDisc:
             ext, size = hit[2], hit[3]
         return hit
     # ---- PSX EXE helpers
-    def exe_read(self, addr, n): return self.read(PSX_EXE_LBA, n, exe_file_off(addr))
-    def exe_words(self, addr, n): return list(struct.unpack('<%dI' % n, self.exe_read(addr, 4 * n)))
-    def exe_write(self, addr, data): self.write(PSX_EXE_LBA, exe_file_off(addr), data)
-    def exe_write_words(self, addr, words): self.exe_write(addr, struct.pack('<%dI' % len(words), *words))
+    def exe_read(self, addr, n):
+        """Read n bytes of the main executable at a RAM address."""
+        return self.read(PSX_EXE_LBA, n, exe_file_off(addr))
+    def exe_words(self, addr, n):
+        """Read n little-endian 32-bit words of the main executable at a RAM address."""
+        return list(struct.unpack('<%dI' % n, self.exe_read(addr, 4 * n)))
+    def exe_write(self, addr, data):
+        """Write bytes into the main executable at a RAM address."""
+        self.write(PSX_EXE_LBA, exe_file_off(addr), data)
+    def exe_write_words(self, addr, words):
+        """Write a list of 32-bit words into the main executable at a RAM address."""
+        self.exe_write(addr, struct.pack('<%dI' % len(words), *words))
     def file_entry(self, i):
         """EXE file-table entry i: (LBA, size, type)."""
         return tuple(self.exe_words(PSX_FILETAB + 12 * i, 3))
     def set_file_entry(self, i, lba, size, typ=None):
+        """Set entry i of the executable's file table: LBA, size and optionally the type."""
         self.exe_write_words(PSX_FILETAB + 12 * i, [lba, size] + ([typ] if typ is not None else []))
 
 # PSX file table in the EXE: 139 x (u32 LBA, u32 size, u32 type) at 0x80136F7C, indexed by file number.
@@ -279,7 +317,9 @@ PSX_TRACK1_SECTORS = 142096
 PSX_EXTEND_SECTORS = 2048             # sectors added to track 1 by extend_track1 (1024 for Cut Man + 1024 for Bonus Mode)
 PSX_END1_FILE = 138                   # file-table entry of END1.DA (CD audio track 2); played via 0x800FC78C only
 
-def _bcd(v): return (v // 10) << 4 | v % 10
+def _bcd(v):
+    """Convert a number below 100 to packed BCD."""
+    return (v // 10) << 4 | v % 10
 def m2_header(lba):
     """Sector header bytes 12..15 (BCD MSF of lba + 150, mode 2)."""
     a = lba + 150
@@ -313,7 +353,9 @@ def extend_track1(disc, n=PSX_EXTEND_SECTORS):
     disc.free = (PSX_FREE_LBA[0], q + n)
     return disc.free
 
-def exe_file_off(addr): return 0x800 + addr - 0x800C0000
+def exe_file_off(addr):
+    """Map a RAM address of the main executable to its offset in the file."""
+    return 0x800 + addr - 0x800C0000
 
 def pac_build(entries):
     """(type, data) list -> PAC bytes in the original layout (header sector, chunks 0x800-aligned, zero padding)."""
@@ -325,7 +367,9 @@ def pac_build(entries):
     assert len(head) <= 0x800
     return head + b'\0' * (0x800 - len(head)) + body
 
-def pac_entries(path): return [(t, b) for t, o, b in unpac(path)]
+def pac_entries(path):
+    """List (type, bytes) for each chunk of a PAC file on disk."""
+    return [(t, b) for t, o, b in unpac(path)]
 
 def pac_merge_grids(entries):
     """Merge chunks 0, 1, 2 (dests 0x8016EF34/F334/F734, contiguous, 0x400 each) into one type-0 chunk:
@@ -335,9 +379,14 @@ def pac_merge_grids(entries):
     return [(0, d[0] + d[1] + d[2])] + entries[3:]
 
 # MIPS encoders (only what the patches need)
-def m_i(op, rs, rt, imm): return op << 26 | rs << 21 | rt << 16 | (imm & 0xFFFF)
-def m_r(rs, rt, rd, sa, fn): return rs << 21 | rt << 16 | rd << 11 | sa << 6 | fn
+def m_i(op, rs, rt, imm):
+    """Assemble a MIPS I-type instruction word."""
+    return op << 26 | rs << 21 | rt << 16 | (imm & 0xFFFF)
+def m_r(rs, rt, rd, sa, fn):
+    """Assemble a MIPS R-type instruction word."""
+    return rs << 21 | rt << 16 | rd << 11 | sa << 6 | fn
 def hi_lo(addr):
+    """Split an address into the (hi, lo) halves for a lui/addiu pair, compensating for lo's sign extension."""
     lo = addr & 0xFFFF; return ((addr + 0x8000) >> 16) & 0xFFFF, lo - 0x10000 if lo & 0x8000 else lo
 def patch_lui_addiu(word_lo, word_hi_insn, addr):
     """Keep registers of an existing lui/addiu pair, replace the address."""
@@ -348,20 +397,33 @@ class Sat:
     BASE2, BASE1 = 0x00200000, 0x06008000
     CODE_END = 0x0027C000
     def __init__(self):
+        """Load the Saturn program files and create the SH-2 disassembler."""
         import capstone as c
         self.p2 = open(os.path.join(SAT_FILES, '2NDREAD.PRG'), 'rb').read()
         self.p1 = open(os.path.join(SAT_FILES, '1STREAD.PRG'), 'rb').read()
         self.md = c.Cs(c.CS_ARCH_SH, c.CS_MODE_SH2 | c.CS_MODE_BIG_ENDIAN)
     def _seg(self, a):
+        """Return (data, base) of the Saturn program file containing address a, or (None, None)."""
         if self.BASE2 <= a < self.BASE2 + len(self.p2): return self.p2, self.BASE2
         if self.BASE1 <= a < self.BASE1 + len(self.p1): return self.p1, self.BASE1
         return None, None
-    def has(self, a): return self._seg(a)[0] is not None
-    def raw(self, a, n): d, b = self._seg(a); return d[a - b:a - b + n]
-    def u32(self, a): d, b = self._seg(a); return struct.unpack('>I', d[a - b:a - b + 4])[0]
-    def u16(self, a): d, b = self._seg(a); return struct.unpack('>H', d[a - b:a - b + 2])[0]
-    def s16(self, a): d, b = self._seg(a); return struct.unpack('>h', d[a - b:a - b + 2])[0]
+    def has(self, a):
+        """True if address a lies inside a loaded Saturn program file."""
+        return self._seg(a)[0] is not None
+    def raw(self, a, n):
+        """Return n raw bytes at Saturn address a."""
+        d, b = self._seg(a); return d[a - b:a - b + n]
+    def u32(self, a):
+        """Read a big-endian unsigned 32-bit value at Saturn address a."""
+        d, b = self._seg(a); return struct.unpack('>I', d[a - b:a - b + 4])[0]
+    def u16(self, a):
+        """Read a big-endian unsigned 16-bit value at Saturn address a."""
+        d, b = self._seg(a); return struct.unpack('>H', d[a - b:a - b + 2])[0]
+    def s16(self, a):
+        """Read a big-endian signed 16-bit value at Saturn address a."""
+        d, b = self._seg(a); return struct.unpack('>h', d[a - b:a - b + 2])[0]
     def dis_lines(self, a, n):
+        """Disassemble n SH-2 instructions from address a into text lines, annotating literal-pool loads with the loaded value."""
         d, b = self._seg(a); out = []
         for _ in range(n):
             try:
@@ -375,7 +437,9 @@ class Sat:
                 s = f"{a:08x}: {self.u16(a):04x}  .word"
             out.append(s); a += 2
         return out
-    def dis(self, a, n=40): return '\n'.join(self.dis_lines(a, n))
+    def dis(self, a, n=40):
+        """Disassemble n SH-2 instructions from address a as one text block."""
+        return '\n'.join(self.dis_lines(a, n))
     def calls(self, lo, hi):
         """Ordered external call targets (jsr/jmp via literal pool) in [lo,hi)."""
         out, regs = [], {}
@@ -391,22 +455,32 @@ class Sat:
 
 # ----------------------------------------------------------------- PSX image
 class Img:
-    def __init__(s, data, base): s.d, s.b, s.e = data, base, base + len(data)
-    def has(s, a): return s.b <= a < s.e - 3
-    def u32(s, a): return struct.unpack('<I', s.d[a - s.b:a - s.b + 4])[0]
+    def __init__(s, data, base):
+        """Wrap a code/data image together with its load base address."""
+        s.d, s.b, s.e = data, base, base + len(data)
+    def has(s, a):
+        """True if address a (with room for a word) lies inside the image."""
+        return s.b <= a < s.e - 3
+    def u32(s, a):
+        """Read a little-endian unsigned 32-bit value at address a."""
+        return struct.unpack('<I', s.d[a - s.b:a - s.b + 4])[0]
 
 class Psx:
     EXE_BASE, OVL_BASE = 0x800C0000, 0x801D8000
     def __init__(self):
+        """Load the PSX main executable and create the MIPS disassembler."""
         import capstone as c
         raw = open(os.path.join(PSX_FILES, 'SLUS_004.53'), 'rb').read()
         self.exe = Img(raw[0x800:], self.EXE_BASE)
         self.md = c.Cs(c.CS_ARCH_MIPS, c.CS_MODE_MIPS32 | c.CS_MODE_LITTLE_ENDIAN); self.md.skipdata = True
     def ovl(self, name):
+        """Load the named overlay as an Img at the overlay base."""
         return Img(open(os.path.join(PSX_FILES, 'OVL', name + '.BIN'), 'rb').read(), self.OVL_BASE)
     def dis(self, img, a, n=40):
+        """Disassemble n MIPS instructions of an image from address a as one text block."""
         return '\n'.join(f"{i.address:08x}: {i.mnemonic:8s} {i.op_str}" for i in self.md.disasm(img.d[a - img.b:a - img.b + 4 * n], a))
     def calls(self, img, lo, hi):
+        """List the jal targets outside [lo, hi) called from code in that range."""
         out = []
         for _, _, mn, ops in self.md.disasm_lite(img.d[lo - img.b:hi - img.b], lo):
             if mn == 'jal':
@@ -437,6 +511,7 @@ PSX_TABLE = {'STAGE09': (0x801DB784, 0x801D8198, 0x801D8220), 'STAGE08': (0x801E
 PSX_P5_TABLE, PSX_P5_LEN = 0x8015039C, 52   # EXE; e.g. P5[0x30] = 0x801E0C6C in STAGE08 (PSX-only Wood Man stand-in)
 
 def load_helper_map(path=None):
+    """Read the Saturn-to-PSX helper address map file into a dict."""
     path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'helper_map.txt')
     mp = {}
     for ln in open(path):
@@ -450,10 +525,13 @@ def load_helper_map(path=None):
 # PSX: u16 LE tile, attr byte with bit 6 cleared, byte 3 unchanged. Exact for every unedited stage (STAGE03 has 13 blocks
 # with Saturn bit 6 = 0 that convert differently: not studied).
 def block_sat_to_psx(b4):
+    """Convert one 4-byte Saturn map block record to the PSX layout."""
     hi = struct.unpack('>H', b4[0:2])[0]
     return struct.pack('<H', hi >> 2) + bytes([b4[2] & 0xBF, b4[3]])
 
-def blocks_sat_to_psx(chunk): return b''.join(block_sat_to_psx(chunk[i:i + 4]) for i in range(0, len(chunk), 4))
+def blocks_sat_to_psx(chunk):
+    """Convert a whole chunk of Saturn map block records to the PSX layout."""
+    return b''.join(block_sat_to_psx(chunk[i:i + 4]) for i in range(0, len(chunk), 4))
 
 # Graphics chunks 0x102 / 0x103: 16x16 tiles, 4 bpp, 128 bytes each; pixel pairs nibble-swapped between systems.
 # Saturn 0x103 (map tiles): each tile = four 8x8 cells (TL, TR, BL, BR; 32 B, 4 B/row). Saturn 0x102: linear (8 B/row).
@@ -466,11 +544,16 @@ def sat_tile(chunk, t, cells=True):
     if cells: seg = bytes(seg[i] for i in _CELL_ORDER)
     return bytes(seg).translate(_NSW)
 def psx_tile_off(t, y):
+    """Byte offset of row y of tile t in a PSX tile-sheet chunk."""
     page, tt = divmod(t, 256); return page * 32768 + ((tt // 16) * 16 + y) * 128 + (tt % 16) * 8
-def psx_tile(chunk, t): return b''.join(chunk[psx_tile_off(t, y):psx_tile_off(t, y) + 8] for y in range(16))
+def psx_tile(chunk, t):
+    """Extract tile t from a PSX tile-sheet chunk as one contiguous block of rows."""
+    return b''.join(chunk[psx_tile_off(t, y):psx_tile_off(t, y) + 8] for y in range(16))
 def psx_put_tile(buf, t, tile):
+    """Write a tile into a PSX tile-sheet buffer at tile index t."""
     for y in range(16): o = psx_tile_off(t, y); buf[o:o + 8] = tile[y * 8:y * 8 + 8]
 def gfx_sat_to_psx(chunk, cells):
+    """Convert a Saturn tile-sheet chunk to the PSX layout, tile by tile."""
     out = bytearray(len(chunk))
     for t in range(len(chunk) // 128): psx_put_tile(out, t, sat_tile(chunk, t, cells))
     return bytes(out)
@@ -496,8 +579,12 @@ M2A_TILE_FIRST = 0x6FE            # first blank PSX STAGE08 0x103 tile slot (0x6
 # 108) removed, the five Saturn records restored (Saturn STAGE08 records 96, 100, 98, 97, 101: two gates, P5 0x04,
 # P5 0x0A, Wood Man; 03 §3).
 M2A_STANDIN_IDX, M2A_SAT_IDX, M2A_FP = 108, (96, 100, 98, 97, 101), 'a2d3f8e4fdd6'
-def m2a_standin(): return place_rec('psx', 'STAGE08', M2A_STANDIN_IDX)
-def m2a_records(): return [place_rec('sat', 'STAGE08', i) for i in M2A_SAT_IDX]
+def m2a_standin():
+    """Return the PSX stand-in placement record for the stage 8 mid-section port."""
+    return place_rec('psx', 'STAGE08', M2A_STANDIN_IDX)
+def m2a_records():
+    """Return the Saturn placement records ported for the stage 8 mid-section."""
+    return [place_rec('sat', 'STAGE08', i) for i in M2A_SAT_IDX]
 
 def restore_stage_map(stage, cells, new_screens, replaced_screens, tile_first, door_blocks=0):
     """Rebuild a PSX stage PAC's chunks 0, 1, 3, 4, 0x103 with screens the PSX cut restored from the Saturn.
@@ -579,6 +666,7 @@ def restore_stage08_map():
     return restore_stage_map('STAGE08', M2A_GRID_CELLS, M2A_NEW_SCREENS, M2A_REPLACED_SCREENS, M2A_TILE_FIRST, 0x20)
 
 def swap32(b):
+    """Reverse the byte order of every 32-bit word in a bytes object."""
     assert len(b) % 4 == 0
     return b''.join(b[i:i + 4][::-1] for i in range(0, len(b), 4))
 
@@ -613,12 +701,12 @@ def restore_stage_sprites(stage):
     assert all(not any(psx_tile(p[0x102], t)) for t in diff)
     out[0x102] = g
     # palettes: the PSX zeroed STAGE08 chunk-9 palettes 0x30-0x33 (Wood Man's set 0xAB uses chunk-8 palette 0x30),
-    # so the sprites drew fully transparent (only the hit flash showed). Colours are BGR555 on both systems; restored
+    # so the sprites drew fully transparent (only the hit flash showed). Colors are BGR555 on both systems; restored
     # with the STP bit clear, like the PSX's other sprite palettes copied unchanged from the Saturn (e.g. 0x2D).
     # STAGE09: the PSX zeroed Cut Man's sprite palettes 0x30-0x32 and replaced background palettes 0x5B / 0x61 (used
     # only by the cut screens 0x15 (Saturn version) / 0x19) with the filler ramp both systems keep in unused slots
-    # (colours 1-15 = xx03); PSX background palettes (>= 0x40) have STP set on every non-zero colour, sprite palettes not.
-    # Shared background palettes the PSX recoloured (STAGE09 0x48/0x4D/0x54/0x5A) keep the PSX colours.
+    # (colors 1-15 = xx03); PSX background palettes (>= 0x40) have STP set on every non-zero color, sprite palettes not.
+    # Shared background palettes the PSX recolored (STAGE09 0x48/0x4D/0x54/0x5A) keep the PSX colors.
     a9 = struct.unpack('>2048H', s[9]); p9 = list(struct.unpack('<2048H', p[9])); pals = []
     filler = lambda pal: all(v & 0x3FF == 3 for v in pal[1:])
     for k in range(128):
@@ -719,7 +807,7 @@ def patch_m2a(disc):
 
 # ----------------------------------------------------------------- C toolchain for PSX code (M2 prep)
 _CROSS = os.environ.get('MM8_CROSS', 'mipsel-linux-gnu-')   # toolchain prefix (the Windows bundle ships its own mipsel-linux-gnu GCC)
-CC = _CROSS + 'gcc'; LD = _CROSS + 'ld'; OBJCOPY = _CROSS + 'objcopy'
+CC = _CROSS + 'gcc'; LD = _CROSS + 'ld'
 
 CFLAGS = ['-march=r3000', '-mabi=32', '-mfp32', '-msoft-float', '-EL', '-O2', '-G0', '-mno-abicalls', '-fno-pic',
           '-mno-check-zero-division', '-fno-builtin', '-ffreestanding', '-nostdlib', '-ffunction-sections',
@@ -801,23 +889,32 @@ def helper_symbols(mp=None):
 # registers as locals, memory accesses translated at lift time) and compiling it with mipsel GCC; the result is checked
 # against the original Saturn code by a differential test (SH-2 interpreter vs unicorn MIPS, `difftest-m2`).
 
-def s8(v): v &= 0xFF; return v - 0x100 if v & 0x80 else v
-def s12(v): v &= 0xFFF; return v - 0x1000 if v & 0x800 else v
-def s16(v): v &= 0xFFFF; return v - 0x10000 if v & 0x8000 else v
+def s8(v):
+    """Sign-extend an 8-bit value."""
+    v &= 0xFF; return v - 0x100 if v & 0x80 else v
+def s12(v):
+    """Sign-extend a 12-bit value."""
+    v &= 0xFFF; return v - 0x1000 if v & 0x800 else v
+def s16(v):
+    """Sign-extend a 16-bit value."""
+    v &= 0xFFFF; return v - 0x10000 if v & 0x8000 else v
 
 DELAYED = {'bra', 'bsr', 'jmp', 'jsr', 'rts', 'bt/s', 'bf/s', 'braf', 'bsrf'}
 
 class Ins:
     __slots__ = ('a', 'op', 'mn', 'n', 'm', 'imm', 'disp', 'tgt', 'pc')
     def __init__(s, a, op, mn, n=None, m=None, imm=None, disp=None, tgt=None, pc=None):
+        """Store a decoded SH-2 instruction: address, opcode, mnemonic and its operand fields."""
         s.a, s.op, s.mn, s.n, s.m, s.imm, s.disp, s.tgt, s.pc = a, op, mn, n, m, imm, disp, tgt, pc
     def __repr__(s):
+        """Format the instruction as address, mnemonic and its present operands."""
         f = [f'r{s.n}' if s.n is not None else None, f'r{s.m}' if s.m is not None else None,
              f'#{s.imm}' if s.imm is not None else None, f'd{s.disp}' if s.disp is not None else None,
              f'->{s.tgt:#x}' if s.tgt is not None else None, f'@pc{s.pc:#x}' if s.pc is not None else None]
         return f'{s.a:08x} {s.mn} ' + ','.join(x for x in f if x)
 
 def decode(op, a):
+    """Decode one 16-bit SH-2 opcode at address a into an Ins."""
     n, m = (op >> 8) & 15, (op >> 4) & 15
     h, l = op >> 12, op & 15
     I = lambda mn, **k: Ins(a, op, mn, **k)
@@ -886,15 +983,26 @@ def decode(op, a):
 
 class Code:
     """Read-only big-endian code/data image: dict of (base, bytes)."""
-    def __init__(self, segs): self.segs = segs
+    def __init__(self, segs):
+        """Hold a list of (base, bytes) code segments."""
+        self.segs = segs
     def _f(self, a, n):
+        """Return n bytes at address a from the segment that contains them; raise KeyError if none does."""
         for b, d in self.segs:
             if b <= a and a + n <= b + len(d): return d[a - b:a - b + n]
         raise KeyError(f'{a:#x}')
-    def u8(self, a): return self._f(a, 1)[0]
-    def u16(self, a): return struct.unpack('>H', self._f(a, 2))[0]
-    def u32(self, a): return struct.unpack('>I', self._f(a, 4))[0]
-    def ins(self, a): return decode(self.u16(a), a)
+    def u8(self, a):
+        """Read an unsigned byte at address a."""
+        return self._f(a, 1)[0]
+    def u16(self, a):
+        """Read a big-endian unsigned 16-bit value at address a."""
+        return struct.unpack('>H', self._f(a, 2))[0]
+    def u32(self, a):
+        """Read a big-endian unsigned 32-bit value at address a."""
+        return struct.unpack('>I', self._f(a, 4))[0]
+    def ins(self, a):
+        """Decode the SH-2 instruction at address a."""
+        return decode(self.u16(a), a)
 
 def successors(i):
     """Control-flow successors of a branch/jump instruction (excluding its delay slot), as (kind, target)."""
@@ -905,9 +1013,9 @@ def successors(i):
     if mn == 'bsr': return [('call', i.tgt), ('ft', i.a + 4)]
     return None
 
-def discover(code, entries, tables, helpers_ok, stops=()):
+def discover(code, entries, tables, stops=()):
     """Find all reachable instructions from `entries`. tables: {table_addr: n_entries} of code-pointer tables
-    (their entries become entries too). helpers_ok(addr) -> True for engine helpers (not followed). stops = Saturn code
+    (their entries become entries too). stops = Saturn code
     addresses that are external functions (bsr / bra to them = call / tail call of a replacement; M7b).
     Returns (insns {addr: Ins}, entry set, call targets set)."""
     seen, work = {}, list(entries)
@@ -916,7 +1024,7 @@ def discover(code, entries, tables, helpers_ok, stops=()):
         for k in range(n):
             e = code.u32(t + 4 * k); ents.add(e); work.append(e)
     calls = set()
-    # PC-relative literal for jsr/jmp targets: resolved in analyse(); here follow constant targets loaded right before
+    # PC-relative literal jsr/jmp targets are resolved in analyze(), not here
     while work:
         a = work.pop()
         while a not in seen:
@@ -947,22 +1055,32 @@ def discover(code, entries, tables, helpers_ok, stops=()):
 CALLER_SAVED = range(0, 8)
 
 def _addr_like(v):
+    """True if a constant looks like a Saturn code or data address."""
     return 0x00200000 <= v < 0x00300000 or 0x06000000 <= v < 0x06100000
 
 class State:
     __slots__ = ('r', 'slots')
-    def __init__(s, r, slots): s.r, s.slots = r, slots
-    def copy(s): return State(list(s.r), dict(s.slots))
+    def __init__(s, r, slots):
+        """Hold abstract register values and stack slots for the lifter's data-flow pass."""
+        s.r, s.slots = r, slots
+    def copy(s):
+        """Return an independent copy of the state."""
+        return State(list(s.r), dict(s.slots))
     def join(s, o):
+        """Merge another state into this one, dropping values that differ; return True if anything changed."""
         ch = False
         for k in range(16):
             if s.r[k] != o.r[k] and s.r[k] is not None: s.r[k] = None; ch = True
         for k in list(s.slots):
             if o.slots.get(k) != s.slots[k]: del s.slots[k]; ch = True
         return ch
-    def key(s): return (tuple(s.r), tuple(sorted(s.slots.items())))
+    def key(s):
+        """Hashable key identifying the state's contents."""
+        return (tuple(s.r), tuple(sorted(s.slots.items())))
 
-def _c(v): return ('c', v & 0xFFFFFFFF)
+def _c(v):
+    """Wrap a value as a 32-bit constant in the lifter's value form."""
+    return ('c', v & 0xFFFFFFFF)
 
 def combine(x, y):
     """Abstract sum of two values. Kinds: ('c', v) constant; ('sp', off) stack address; ('rt', k) runtime value + small
@@ -1062,9 +1180,11 @@ def step(code, i, st, tables):
     # compares, tst, nop, branches, mul (macl), clrt/sett, lds: no register change
     return s
 
-def s32(v): v &= 0xFFFFFFFF; return v - (1 << 32) if v & 0x80000000 else v
+def s32(v):
+    """Sign-extend a 32-bit value."""
+    v &= 0xFFFFFFFF; return v - (1 << 32) if v & 0x80000000 else v
 
-def analyse(code, insns, func_entries, tables, stops=()):
+def analyze(code, insns, func_entries, tables, stops=()):
     """Per-function dataflow. Returns {func_entry: {addr: State-before}} for every instruction reachable from that
     entry without following calls (jmp through a known table and plain branches are followed)."""
     res = {}
@@ -1110,6 +1230,7 @@ def analyse(code, insns, func_entries, tables, stops=()):
     return res
 
 def _put(states, work, a, s):
+    """Merge state s at address a into the work-list analysis, queueing a if its state is new or changed."""
     if a not in states: states[a] = s.copy(); work.append(a)
     elif states[a].join(s): work.append(a)
 
@@ -1149,6 +1270,7 @@ INLINE_HELPERS = {
 }
 
 def _ctype(size, signed=True):
+    """C type name for a memory access of the given size and signedness."""
     return {1: 's8' if signed else 'u8', 2: 's16' if signed else 'u16', 4: 'u32'}[size]
 
 def lift(code, name, entry, tables, port, extra_entries=(), stops=(), stack_words=48, nargs=1):
@@ -1156,10 +1278,10 @@ def lift(code, name, entry, tables, port, extra_entries=(), stops=(), stack_word
     reached by bsr / bra that are not lifted into this function but called as port.helper(addr) (another lifted
     function or a hand-written replacement; M7b). Returns C source."""
     stops = set(stops)
-    ins, ents, calls = discover(code, [entry] + list(extra_entries), tables, None, stops)
+    ins, ents, calls = discover(code, [entry] + list(extra_entries), tables, stops)
     tabs = {t: [code.u32(t + 4 * k) for k in range(n)] for t, n in tables.items()}
     fes = [entry] + sorted(calls) + list(extra_entries)
-    res = analyse(code, ins, fes, tabs, stops)
+    res = analyze(code, ins, fes, tabs, stops)
     more = set()
     for fe, st in res.items():
         for a, s in st.items():
@@ -1169,7 +1291,7 @@ def lift(code, name, entry, tables, port, extra_entries=(), stops=(), stack_word
                 if v and v[0] == 'tab': more |= set(tabs[v[1]])
                 elif v and v[0] == 'c' and v[1] in ins: more.add(v[1])
     fes = fes + sorted(more - set(fes))
-    res = analyse(code, ins, fes, tabs, stops)
+    res = analyze(code, ins, fes, tabs, stops)
     # merge contexts: per address list of states
     ctx = {}
     for fe, st in res.items():
@@ -1379,6 +1501,7 @@ def lift(code, name, entry, tables, port, extra_entries=(), stops=(), stack_word
 
 OBJ_WORD_FIELDS = (0x08, 0x0C, 0x10, 0x14, 0x18, 0x1C, 0x20, 0x28, 0x38, 0x3C, 0x4C)
 def wm_field(off, size, a=None, words=OBJ_WORD_FIELDS):
+    """Map an object field offset and access size to the PSX offset, adjusting for fields stored as words."""
     for w in words:
         if w <= off < w + 4 and size < 4:
             return w + (4 - (off - w) - size)
@@ -1406,15 +1529,18 @@ class BossPort:
     entries; custom {sat helper: C source} = helpers with no PSX function, implemented in the generated C file.
     word_fields = object fields that are 32-bit words (sub-word accesses are byte-swapped), set per handler."""
     def __init__(self, spec):
+        """Set up a boss port from its spec: data range, globals, blocks, custom helpers and the helper map."""
         self.spec = spec; self.lo, self.hi = spec['data']; self.globals = spec['globals']
         self.blocks = spec.get('blocks', []) + PORT_BLOCKS; self.custom = spec.get('custom', {})
         self.hm = load_helper_map()
         self.used_helpers = set(); self.used_custom = set(); self.word_fields = OBJ_WORD_FIELDS
     def helper(self, sat, a):
+        """Return the C name of the PSX helper for a Saturn helper address; raise if it is not mapped."""
         if sat in self.custom: self.used_custom.add(sat); return f'h_{sat:08x}'
         if sat not in self.hm: raise ValueError(f'{a:08x}: helper {sat:08x} not mapped')
         self.used_helpers.add(sat); return f'h_{sat:08x}'
     def value(self, v, a):
+        """Translate a Saturn constant into a C expression: data pointer, mapped address or plain number."""
         if not _addr_like(v): return f'{v:#x}'
         if self.lo <= v < self.hi: return f'((u32)sat_data + {v - self.lo:#x})'
         if v in self.hm or v in INLINE_HELPERS or v in self.custom or 0x00200000 <= v < 0x00280000: return f'{v:#x} /* code */'
@@ -1427,6 +1553,7 @@ class BossPort:
             if lo <= v < hi: return f'{p + v - lo:#x} /* {nm} */'
         return f'{v:#x} /* UNTRANSLATED */'
     def const_addr(self, sat, size, kind, a):
+        """C expression for a constant Saturn address used by a load or store; None for stores to dropped globals."""
         if sat in WM_DROP:
             if kind == 'st': return None
             raise ValueError(f'{a:08x}: load from dropped {sat:08x}')
@@ -1446,11 +1573,13 @@ class BossPort:
                 if lo <= sat < hi: return f'{p + sat - lo:#x}'
         raise ValueError(f'{a:08x}: no PSX address for {sat:08x} size {size}')
     def cx_addr(self, B, sat, size, kind, a, expr, disp):
+        """C expression for an indexed access base+index inside a mapped data region; raise if outside any."""
         if self.lo <= B < self.hi and self.lo <= sat < self.hi: return f'({expr} + ({disp}))'
         if size == 1 and any(lo <= B < hi and lo <= sat < hi for lo, hi, p, nm in self.blocks):
             return f'({expr} + ({disp}))'          # byte table in a block (e.g. chunk 8 [+0x27]); expr holds the PSX base
         raise ValueError(f'{a:08x}: indexed access outside data region {B:08x}/{sat:08x}')
     def field(self, off, size, a):
+        """Map an object field offset and size to the PSX offset, unless the access is listed as raw."""
         if a in self.spec.get('raw_at', ()): return off    # not an object (e.g. a data record), no word-field rule
         return wm_field(off, size, words=self.word_fields)
 
@@ -1458,12 +1587,15 @@ WM_HALF_TABLES = [(0x29347A, 4)]                    # (addr, count) halfword tab
 WM_CODE_TABLES = {0x2933DC: 4, 0x2933EC: 5, 0x293400: 8, 0x293420: 4, 0x293430: 4, 0x293440: 3,
                0x2934A0: 5, 0x2934B4: 3, 0x2934C0: 3, 0x2934CC: 5}
 def _wood_state(rnd):
+    """Random object state for the Wood Man test trials."""
     ph = rnd.randrange(4); st = {0: 0, 1: rnd.randrange(5), 2: rnd.randrange(8), 3: rnd.randrange(3)}[ph]
     return {1: ph, 2: st, 3: rnd.randrange(4), 6: 0x63, 7: 0, 0x54: rnd.randrange(5)}
 def _leaf_state(rnd):
+    """Random object state for the leaf-boss test trials."""
     ph = rnd.randrange(5); st = {0: 0, 1: rnd.randrange(3), 2: rnd.randrange(3), 3: rnd.randrange(3), 4: rnd.randrange(5)}[ph]
     return {1: ph, 2: st, 3: rnd.randrange(4), 6: 0x64, 7: rnd.randrange(4), 0x53: rnd.randrange(4), 0x32: rnd.randrange(15)}
 def _wood_cam(rnd):
+    """Random camera settings for the Wood Man test trials."""
     cx = rnd.choice([0x1200, 0x1210, 0x1100, rnd.randrange(0x1100, 0x1300)])
     return [(6, cx), (0x14, rnd.choice([0x1200, cx])), (0x16, 0x400)]
 WOOD_TRIALS = {'wood': dict(fn='wood_man', entry=0x258F00, pool='P2', layout='wood', state=_wood_state, children=[0x63, 0x64, 0x39],
@@ -1483,9 +1615,9 @@ CUT_BLOCKS = [(0x0602DA84, 0x0602DA98, 0x801C336C, 'DA84 block'),            # 0
               (0x0602DAF0, 0x0602DAFC, 0x8015D224, 'DAF0 block (fade)'),     # same struct: fade task 0x0600E298 / 0x80109CB8
               (0x06035EE0, 0x060361E1, 0x801CF540, 'P5 pool (+ end pointer)')]  # 32 x 0x18 (02 §Pools)
 CUT_BRIGHT_C = r"""
-/* Saturn 0x06010B50(level, mask): colour offset on the channels in mask (1 = red, 2 = green, 4 = blue). The PSX kept
+/* Saturn 0x06010B50(level, mask): color offset on the channels in mask (1 = red, 2 = green, 4 = blue). The PSX kept
    only the all-channel version (0x06010A24 = 0x8010BB88 -> 0x8010BBE4: brightness bytes 0x801B299B/C/D = R/G/B of the
-   textured-primitive colour, 0x80 = neutral, level a -> 0x80 + 4(a - 1) for a > 0, 0x80 + 4a for a < 0, dirty flag
+   textured-primitive color, 0x80 = neutral, level a -> 0x80 + 4(a - 1) for a > 0, 0x80 + 4a for a < 0, dirty flag
    0x8016CA90) and emptied this one (0x8010BC40 = jr ra). Same level law, on the masked channels; the others neutral. */
 __attribute__((noinline, noipa)) u32 h_06010b50(u32 level, u32 mask, u32 c, u32 d)
 {
@@ -1498,6 +1630,7 @@ __attribute__((noinline, noipa)) u32 h_06010b50(u32 level, u32 mask, u32 c, u32 
 }
 """
 def _cut_state(rnd):
+    """Random object state for the Cut Man test trials."""
     v = rnd.choice([0, 0, 0, 1, 1, 2])
     if v == 0:
         ph = rnd.randrange(4); st = rnd.randrange((4, 6, 5, 5)[ph]); sub = rnd.randrange(7 if (ph, st) == (1, 3) else 4)
@@ -1505,11 +1638,14 @@ def _cut_state(rnd):
     else: ph, st, sub = rnd.randrange(256), rnd.randrange(4), rnd.randrange(4)
     return {1: ph, 2: st, 3: sub, 6: 0x62, 7: v}
 def _cut_cam(rnd):
+    """Random camera settings for the Cut Man test trials."""
     cx = rnd.choice([0xD00, 0x700, 0x600, rnd.randrange(0x600, 0xE00)])
     return [(6, cx), (8, rnd.choice([0x400, 0x500])), (0x14, rnd.choice([0xD00, cx])), (0x16, 0x400)]
 def _alarm_state(rnd):
+    """Random object state for the alarm-object test trials."""
     return {1: rnd.randrange(2), 6: 0x34, 7: 0, 0x14: rnd.randrange(4), 0x15: rnd.randrange(10), 0x16: rnd.randrange(2)}
 def _alarm_cam(rnd):
+    """Random camera settings for the alarm-object test trials."""
     return [(6, rnd.choice([0x8B0, 0xD00, rnd.randrange(0x600, 0xE00)])), (8, rnd.choice([0xA00, 0x400, rnd.randrange(0x400, 0xB00)]))]
 CUT_WORD_FIELDS = OBJ_WORD_FIELDS + (0x54,)     # Cut Man <-> his variant-1 child (Rolling Cutter?) pointer at +0x54 (0x258E90 / 0x258E92)
 CUT_TRIALS = {'cut': dict(fn='cut_man', entry=0x257E60, pool='P2', layout='cut', state=_cut_state, children=[0x62, 0x62, 0x39],
@@ -1523,6 +1659,7 @@ CUT_SPEC = dict(name='cut', data=CUT_DATA, globals=CUT_GLOBALS, code_tables=CUT_
                           ('p5_alarm', 0x2083E0, 0x34, [], (0x08, 0x0C, 0x10))])
 
 def wm_data_bytes(sat, spec=None):
+    """Return the Saturn data region of a boss spec with its code and half-word tables byte-swapped for the PSX."""
     spec = spec or WOOD_SPEC; lo, hi = spec['data']
     d = bytearray(sat.p2[lo - sat.BASE2:hi - sat.BASE2])
     for t, n in spec['code_tables'].items():
@@ -1534,6 +1671,7 @@ def wm_data_bytes(sat, spec=None):
     return bytes(d)
 
 def wm_c_file(sat, port, bodies):
+    """Generate the C source for a lifted boss: helper declarations, converted data table and function bodies."""
     hm = port.hm; lo, hi = port.spec['data']
     out = ['/* Generated by mm8tool (SH-2 lifter) from Saturn 2NDREAD.PRG - do not edit. */',
            'typedef signed char s8; typedef unsigned char u8; typedef short s16; typedef unsigned short u16;',
@@ -1558,16 +1696,20 @@ def boss_lift(spec):
     return wm_c_file(sat, port, bodies), port
 
 def boss_compile(spec, base, workdir=None):
+    """Lift a boss spec to C, compile and link it at base, and check for illegal instructions; return (image, symbols, port, source path)."""
     import tempfile
     wd = workdir or tempfile.mkdtemp(prefix='mm8' + spec['name'] + '_')
     csrc, port = boss_lift(spec)
     path = os.path.join(wd, spec['cfile']); open(path, 'w').write(csrc)
-    data, sy = compile_c([path], base, helper_symbols(), workdir=wd)
+    syms = helper_symbols(); syms.update({f'h_{h:08x}': a for h, a in spec.get('helper_addr', {}).items()})
+    data, sy = compile_c([path], base, syms, workdir=wd)
     probs = check_r3000(data, base, sy['sat_data'])
     assert not probs, probs[:5]
     return data, sy, port, path
 
-def wm_compile(base, workdir=None): return boss_compile(WOOD_SPEC, base, workdir)
+def wm_compile(base, workdir=None):
+    """Compile the Wood Man port at base."""
+    return boss_compile(WOOD_SPEC, base, workdir)
 
 def relocate_enemy_table(ovl, stage, extra):
     """Append a 153-entry copy of the overlay's P2/P3 table (16-byte aligned): P2 0x00-0x61, then `extra` = handlers
@@ -1647,8 +1789,12 @@ M4_TILE_FIRST = 0x4A6            # PSX STAGE09 0x103 slots 0x4A6-0x4AF blank and
 # Cut Man, three P5 0x34 (red alarm flash + siren, ported: p5_alarm) and the P5 0x11 camera trigger v0x0B (bounds 0x7B/0x4A)
 # (read from the discs by position: PSX STAGE09 record 58 = bolt 38; Saturn STAGE09 records 59, 69, 70, 71, 72)
 M4_BOLT38_IDX, M4_SAT_IDX, M4_FP = 58, (59, 69, 70, 71, 72), '6f6288ec00d4'
-def m4_bolt38(): return place_rec('psx', 'STAGE09', M4_BOLT38_IDX)
-def m4_records(): return [place_rec('sat', 'STAGE09', i) for i in M4_SAT_IDX]
+def m4_bolt38():
+    """Return the PSX stage 9 placement record replaced by the port."""
+    return place_rec('psx', 'STAGE09', M4_BOLT38_IDX)
+def m4_records():
+    """Return the Saturn stage 9 placement records to port."""
+    return [place_rec('sat', 'STAGE09', i) for i in M4_SAT_IDX]
 PSX_STAGE09_FILE, PSX_STAGE09_ENTRY = 18, None
 PSX_STAGE09_PAC_FILE = 131
 M4_MAGIC = b'MM8R-M4\0'
@@ -1677,7 +1823,7 @@ def restore_stage09():
 
 def patch_m4a(disc, lba):
     """Rebuild STAGE09.PAC (restore_stage09) and move it to the free sectors at `lba` (it grows by ~10 sectors and its
-    neighbour STAGE09 file follows directly): file-table entry 131 + ISO record repointed. Returns info."""
+    neighbor STAGE09 file follows directly): file-table entry 131 + ISO record repointed. Returns info."""
     ext, sz, _ = pac_locate(disc, 'STDATA/STAGE09.PAC')
     assert disc.read(ext, sz) == _file(os.path.join(PSX_FILES, 'STDATA', 'STAGE09.PAC')), 'STAGE09.PAC already patched?'
     assert disc.file_entry(PSX_STAGE09_PAC_FILE)[:2] == (ext, sz)
@@ -1692,6 +1838,7 @@ def patch_m4a(disc, lba):
 # only source. Both PACs keep their size and LBA: the chunk is patched in place.
 M5_BOLT19_IDX, M5_FP = 12, 'd65cff91fc59'           # PSX STAGE05 record 12 = P3 0x25 variant 19 (read from the disc)
 def m5_bolt19():
+    """Return the PSX stage 5 placement record replaced by the port, checking its fingerprint."""
     r = place_rec('psx', 'STAGE05', M5_BOLT19_IDX); assert fp(r) == M5_FP, 'unexpected STAGE05 record 12'; return r
 
 # ---- Credits hint (Phase 3 item 11): the Saturn's last credits page adds "BONUS MODE (L+R+START BUTTON)" under "AND
@@ -1835,6 +1982,40 @@ def patch_m8_whistle(disc):
     disc.write(ext, 0, m8w_pbgm35(old))
     return dict(whistle_lba=ext, whistle_size=sz)
 
+# ---- Wily Appear (music 0x3D and 0x3F; 0x80125C14 picks one by a story byte): PBGM3D and PBGM3F hold the same song
+# and the same music programs, but VAG 1, which only music programs use (SEQ channels 2-5), is the instrument sample in
+# PBGM3D and in PBGM3F a copy of one of its own sound-effect samples, so four parts of the song play a sound effect from
+# their first note on. The Saturn's two banks (WILY1 / WILY2B) are identical in the song and every music voice.
+# PBGM3F is rewritten in place with PBGM3D's VAG 1 (read from the disc); its sound effects and ID table are unchanged.
+WAP_PAC, WAP_SRC = 'SOUND/PBGM3F.PAC', 'SOUND/PBGM3D.PAC'
+WAP_SEQ_FP, WAP_VAG_FP = '2963ca6f145c', '9a06dfa059d2'      # the shared song, PBGM3D's VAG 1
+
+def wap_pbgm3f(pac, src):
+    """PBGM3F.PAC with VAG 1 = PBGM3D's VAG 1 (same file size, zero padded). pac / src = the disc's PBGM3F / PBGM3D."""
+    ch = [(t, b) for t, o, b in unpac_bytes(pac)]
+    c = dict(ch); s = {t: b for t, o, b in unpac_bytes(src)}
+    assert c[1] == s[1] and fp(bytes(c[1])) == WAP_SEQ_FP, 'unexpected Wily Appear song'
+    v, w = vab_split(c[4], c[0x201]), vab_split(s[4], s[0x201])
+    assert fp(bytes(w['vags'][0])) == WAP_VAG_FP and v['vags'][0] in v['vags'][1:], 'unexpected Wily Appear samples'
+    for x in (v, w):                                     # VAG 1 is used by music programs only (program 16 = sounds)
+        users = {p for p in range(len(x['tones'])) for t in range(x['progs'][p][0])
+                 if struct.unpack_from('<H', x['tones'][p][t], 0x16)[0] == 1}
+        assert users and max(users) < 16, 'VAG 1 used by a sound effect'
+    assert all(v['progs'][p] == w['progs'][p] and v['tones'][p] == w['tones'][p] for p in range(16)), 'music programs differ'
+    v['vags'][0] = w['vags'][0]
+    h, b = vab_join(v)
+    new = pac_build([(t, h if t == 4 else b if t == 0x201 else d) for t, d in ch])
+    assert len(new) <= len(pac)
+    return new + bytes(len(pac) - len(new))
+
+def patch_wily_appear(disc):
+    """Wily Appear's music 0x3F with PBGM3D's instrument sample (PBGM3F in place). Returns info."""
+    ext, sz, _ = pac_locate(disc, WAP_PAC); se, ssz, _ = pac_locate(disc, WAP_SRC)
+    old = disc.read(ext, sz)
+    assert old == _file(os.path.join(PSX_FILES, *WAP_PAC.split('/'))), 'PBGM3F.PAC already patched?'
+    disc.write(ext, 0, wap_pbgm3f(old, disc.read(se, ssz)))
+    return dict(wap_lba=ext, wap_size=sz)
+
 # ---- README item 5 (Phase 3): the HUD's Mega Man head icon at the Saturn's position. The life-bar panel is drawn from a
 # list of 8-byte sprite records (u16 x, u16 y, then tile and palette bytes; terminator byte 7 = 0xFF): PSX EXE
 # 0x80136DB0 (drawn by 0x800FADD8 from the life-bar code 0x800FA6AC), Saturn 1STREAD 0x0602B284 (drawn by the HUD
@@ -1888,8 +2069,11 @@ M8P_MAGIC = b'MM8R-M8\0'
 PSX_STAGE05_FILE = 14
 M8_ABS_C = """/* Saturn 0x06019C50 = abs(r4) (C library; cmp/pl, neg). */
 __attribute__((noinline, noipa)) u32 h_06019c50(u32 a, u32 b, u32 c, u32 d) { s32 x = (s32)a; return (u32)(x > 0 ? x : -x); }"""
-def _bat_state(rnd): return {1: rnd.randrange(3), 2: rnd.randrange(4), 3: rnd.randrange(8), 6: 0x22, 7: rnd.choice([0, 1])}
+def _bat_state(rnd):
+    """Random object state for the lifter's bat-enemy trial runs."""
+    return {1: rnd.randrange(3), 2: rnd.randrange(4), 3: rnd.randrange(8), 6: 0x22, 7: rnd.choice([0, 1])}
 def _bat_cam(rnd):
+    """Random camera settings for the lifter's bat-enemy trial runs."""
     cx = rnd.randrange(0x800, 0x1000)
     return [(6, cx), (8, rnd.choice([0xA00, 0x1400, rnd.randrange(0x1400, 0x1700)])), (0x14, cx), (0x16, 0x1400)]
 BAT_CODE_TABLES = {0x290CF8: 3, 0x290D04: 4}          # phase table (3), state table of phase 1 (4)
@@ -1913,7 +2097,10 @@ def m8p_chunk(stage):
     t = placement_terminator(pc)
     assert set(pc[t + 8:]) <= {0} and len(recs) < 255, stage
     out = b''.join(recs) + pc[t:t + 8]
-    return out + bytes(len(pc) - len(out))
+    out += bytes(len(pc) - len(out))
+    d = ene_tail(stage)                                 # README item 13: the PSX enemies' difference, at the chunk's end
+    assert not any(out[len(out) - len(d):]), stage
+    return out[:len(out) - len(d)] + d
 
 def build_m8_bat_overlay(ovl, workdir=None):
     """STAGE05.BIN + marker + lifted bat code + data; enemy-table entry 0x22 -> the bat (in place). Returns (bytes, info)."""
@@ -2012,6 +2199,8 @@ def m8d_chunk(st, tables=None):
     for o, f in M8D_STATE_SWAP:
         state[o:o + struct.calcsize(f)] = struct.pack('<' + f, *struct.unpack_from('>' + f, state, o))
     out[M8D_STATE:M8D_SAVE] = state
+    d = ene_demo_data(st)                               # README item 13: the PSX's own record (ene_demo unpacks it)
+    out[ENE_DEMO_DATA:ENE_DEMO_DATA + len(d)] = d
     return bytes(out)
 
 def patch_m8_demos(disc):
@@ -2023,6 +2212,266 @@ def patch_m8_demos(disc):
             ty, off, n = next(c for c in chunks if c[0] == typ); assert len(new) == n, (st, typ)
             disc.write(ext, off, new)
     return dict(m8_demos=len(M8D_DEMOS))
+
+# ---- README item 13: the ENEMY LAYOUT row of CUSTOMIZE MODE (03 §Open plans "13 - ENEMIES row"): the Saturn's enemies (the
+# build's lists, items 3 and 7) or the PSX's. A global choice, byte ENE_E of item 11's MUS_DATA (1 = Saturn; 0 = PSX,
+# the image's value at power-on); the row's caption is ENEMY LAYOUT. PSX mode swaps only the enemy records (pool byte 0 / 1 = P2) for the PSX's, in the PSX's
+# order, Tengu Man's platforms (STAGE03 P3 type 0x13, ENE_P3), the intro stage's bird flocks (P4 type 0x04, ENE_P4)
+# and the enemy spawners of STAGE07 (P5 type 0x27) and STAGE08 (P5 type 0x25) (ENE_P5) for the PSX's; every other record stays the Saturn's
+# (the water records, Cut Man's alarm, Wood Man's arena; the two PSX floor bolts stay out); Wood Man and Cut Man stay;
+# the PSX's type-0x22 records of STAGE05 (the
+# PSX stub there, the build's bat) are dropped with the bats. The difference is data at the end of each chunk 0x0A
+# (ene_tail); resident code applies it right after the stage loader (0x801014E8, the one reader of the stage files,
+# called at ENE_STAGE_CALL only when a stage is loaded: a new stage, the second half, a save load, a continue; never on a
+# respawn) and before the attract demo's init, which also unpacks the PSX's own demo record (ene_demo_data). The code
+# lives on the disc in EXE code nothing reaches (ENE_BASE .. ENE_END: SDK routines with no reference from the EXE, any
+# overlay or the build's own code; `verify`); at run time only the byte changes (00 item 117).
+ENE_E, ENE_DEFAULT = 3, 0                              # power-on: the PSX's objects
+ENE_AREA, ENE_FP = (0x800CD634, 0x800CDD3C), 'e16f642930f2'   # the unreached code (its fingerprint on the disc)
+ENE_BASE, ENE_END = (ENE_AREA[0] + 15) & ~15, ENE_AREA[1]       # item 13's code (.text: 16-aligned)
+ENE_STAGE_CALL, ENE_LOADER = 0x80100CB8, 0x801014E8   # stage start: jal loader (nop in the delay slot), only on a load
+ENE_DEMO_CALL, ENE_DEMO_INIT = 0x800FF364, 0x8011D528 # title sub-state 5: jal demo init (nop), after PDEMO is in RAM
+PSX_STAGE_DEST = 0x80137850                            # dest table of the stage PACs (chunk type -> RAM)
+ENE_LIST, ENE_DEMO_REC = 0x801C2B3C, 0x80060000        # its entries 0x0A (the list) and 0x11 (the demo record)
+ENE_KEEP = {'STAGE08': {0x63}, 'STAGE08B': {0x63}, 'STAGE09': {0x62}}   # Saturn P2 types kept: Wood Man, Cut Man
+ENE_DROP = {'STAGE05': {0x22}, 'STAGE05B': {0x22}}                      # PSX P2 types dropped: the bat's entry
+ENE_P3 = {st: {0x13} for st in ('STAGE03', 'STAGE03B', 'PDEMO03')}       # P3 types swapped too: Tengu Man's platforms
+ENE_P4 = {st: {0x04} for st in ('STAGE00', 'PDEMO00')}                    # P4 types swapped too: the intro stage's bird flocks
+ENE_P5 = {**{st: {0x27} for st in ('STAGE07', 'STAGE07B')},               # P5 types swapped too: the enemy spawners of
+          **{st: {0x25} for st in ('STAGE08', 'STAGE08B')}}               # Astro Man's and Search Man's stages
+ENE_DEMO_FRAMES = 2048                                 # frames of the PSX record unpacked (a demo reads at most 1864)
+ENE_DEMO_DATA = M8D_RAW + 2 * ENE_DEMO_FRAMES          # the packed PSX record, in raw-input frames never read
+
+def _ene_recs(side, st):
+    """Records of a chunk 0x0A up to its terminator, in the PSX byte layout."""
+    b = pac_chunks(side, st)[0xA]; out = []
+    for i in range(0, placement_terminator(b), 8):
+        r = b[i:i + 8]
+        out.append(r[:4] + struct.pack('<2H', *struct.unpack('>2H', r[4:])) if side == 'sat' else r)
+    return out
+
+def _ene_lcs(a, b):
+    """Index pairs of a longest common subsequence of a and b."""
+    n, m = len(a), len(b); L = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        for j in range(m - 1, -1, -1):
+            L[i][j] = L[i + 1][j + 1] + 1 if a[i] == b[j] else max(L[i + 1][j], L[i][j + 1])
+    i = j = 0; out = []
+    while i < n and j < m:
+        if a[i] == b[j]: out.append((i, j)); i += 1; j += 1
+        elif L[i + 1][j] >= L[i][j + 1]: i += 1
+        else: j += 1
+    return out
+
+@_memo
+def ene_plan(st):
+    """(Saturn list, removed Saturn indices, [(final position, PSX record)] added, final PSX-mode list) of `st`: the
+    Saturn's P2 records not in a longest common subsequence with the PSX's are removed, the PSX's not in it are added
+    right before the next shared one, so the final order of the swapped records is the PSX's. Swapped: the P2 records
+    (Wood Man and Cut Man kept, the PSX's STAGE05 bat entries dropped), in STAGE03 the P3 platforms (ENE_P3) and in
+    STAGE00 the P4 bird flocks (ENE_P4), in STAGE07 / STAGE08 the P5 enemy spawners (ENE_P5)."""
+    S, P = _ene_recs('sat', st), _ene_recs('psx', st)
+    keep, drop, p3, p4, p5 = (ENE_KEEP.get(st, set()), ENE_DROP.get(st, set()), ENE_P3.get(st, set()), ENE_P4.get(st, set()),
+                              ENE_P5.get(st, set()))
+    swap = lambda r: ((r[3] < 2 and r[1] not in keep) or (r[3] == 2 and r[1] in p3) or (r[3] == 3 and r[1] in p4)
+                      or (r[3] == 4 and r[1] in p5))   # enemies, Tengu Man's platforms, the intro's birds, the spawners
+    sidx = [i for i, r in enumerate(S) if swap(r)]
+    ps = [r for r in P if swap(r) and not (r[3] < 2 and r[1] in drop)]
+    pr = _ene_lcs([S[i] for i in sidx], ps)
+    shared = {sidx[a]: b for a, b in pr}
+    rm = [i for i in sidx if i not in shared]
+    pend = [b for b in range(len(ps)) if b not in {b for a, b in pr}]
+    F, adds = [], []
+    for i, r in enumerate(S):
+        if i in rm: continue
+        while i in shared and pend and pend[0] < shared[i]: adds.append((len(F), ps[pend[0]])); F.append(ps[pend.pop(0)])
+        F.append(r)
+    for b in pend: adds.append((len(F), ps[b])); F.append(ps[b])
+    assert [r for r in F if swap(r)] == ps and len(F) <= len(S) < 255, st
+    return S, rm, adds, F
+
+def ene_tail(st):
+    """The PSX-mode difference stored at the end of `st`'s chunk 0x0A (ene_list applies it): ... mask (bit r = remove
+    Saturn record r), added records (8 bytes each, word-aligned), their final positions (u8 each, ascending), u8 mask
+    bytes, u8 records added, u8 pending flag (1; ene_list clears it). Empty when nothing changes."""
+    S, rm, adds, F = ene_plan(st)
+    if not rm and not adds: return b''
+    mb = (len(S) + 7) // 8; mask = bytearray(mb)
+    for i in rm: mask[i >> 3] |= 1 << (i & 7)
+    tail = bytes(p for p, r in adds) + bytes((mb, len(adds), 1))
+    recs = b''.join(r for p, r in adds)
+    L = len(pac_chunks('psx', st)[0xA]); pos = L - len(tail)
+    assert L == len(pac_chunks('psx', 'STAGE00')[0xA]), st               # ene_list is assembled for one list size
+    out = bytes(mask) + recs + bytes(pos - (pos & ~3)) + tail
+    assert L - len(out) >= 8 * (len(S) + 1) and (L - len(out) + mb) % 4 == 0, st
+    return out
+
+def ene_demo_data(st):
+    """The PSX's own demo record of `st`, packed: u16 runs, 0; the record's words 1-2; its start state (M8D_STATE ..
+    M8D_SAVE); runs of (u16 frames, raw word, game word) covering frames 0 .. ENE_DEMO_FRAMES - 1."""
+    p = pac_chunks('psx', st)[0x11]
+    raw = struct.unpack_from('<%dH' % ENE_DEMO_FRAMES, p, M8D_RAW); game = struct.unpack_from('<%dH' % ENE_DEMO_FRAMES, p, M8D_GAME)
+    runs = []
+    for k in range(ENE_DEMO_FRAMES):
+        if runs and runs[-1][1:] == [raw[k], game[k]] and runs[-1][0] < 0xFFFF: runs[-1][0] += 1
+        else: runs.append([1, raw[k], game[k]])
+    out = struct.pack('<2H', len(runs), 0) + p[4:12] + p[M8D_STATE:M8D_SAVE] + b''.join(struct.pack('<3H', *r) for r in runs)
+    assert ENE_DEMO_DATA + len(out) <= M8D_GAME and (M8D_SAVE - M8D_STATE) % 4 == 0
+    return out
+
+def ene_asm(L, rec):
+    """Item 13's resident code for ENE_BASE: ene_stage (the stage start's loader call: loader, then ene_list),
+    ene_demo (the demo init call: ene_list and, with the PSX enemies, the PSX's demo record unpacked into `rec`, then the
+    demo init), ene_list (with the PSX enemies, the difference at the end of the L-byte list applied once: removals
+    forward, then the added records merged in from the end; returns v0 = 1 with the PSX enemies)."""
+    v = dict(MUS_HI=hi_lo(MUS_DATA)[0], MUS_E=hi_lo(MUS_DATA)[1] + ENE_E, LIST_HI=hi_lo(ENE_LIST)[0], LIST_LO=hi_lo(ENE_LIST)[1],
+             REC_HI=hi_lo(rec)[0], REC_LO=hi_lo(rec)[1], LOADER=ENE_LOADER, INIT=ENE_DEMO_INIT, LEN=L,
+             DATA=ENE_DEMO_DATA, STATE=M8D_STATE, NST=(M8D_SAVE - M8D_STATE) // 4, RAW=M8D_RAW, GAME=M8D_GAME)
+    t = r'''
+    .set noreorder
+    .set noat
+    .text
+    .globl ene_stage
+ene_stage:
+    addiu $sp, $sp, -24
+    sw    $ra, 16($sp)
+    jal   LOADER
+    nop
+    jal   ene_list
+    nop
+    lw    $ra, 16($sp)
+    addiu $sp, $sp, 24
+    jr    $ra
+    nop
+    .globl ene_demo
+ene_demo:
+    addiu $sp, $sp, -24
+    sw    $ra, 16($sp)
+    jal   ene_list
+    nop
+    beqz  $v0, 9f
+    lui   $t0, REC_HI
+    addiu $t0, $t0, REC_LO
+    addiu $a1, $t0, DATA
+    lhu   $t2, 0($a1)            # runs
+    addiu $a0, $t0, 4
+    addiu $a1, $a1, 4
+    jal   wcopy                  # the record's words 1-2
+    ori   $a2, $zero, 2
+    addiu $a0, $t0, STATE
+    jal   wcopy                  # its start state
+    ori   $a2, $zero, NST
+    addiu $a0, $t0, RAW
+    addiu $a3, $t0, GAME
+1:  lhu   $t3, 0($a1)            # frames, raw word, game word
+    lhu   $t4, 2($a1)
+    lhu   $t5, 4($a1)
+    addiu $a1, $a1, 6
+    addiu $t2, $t2, -1
+2:  sh    $t4, 0($a0)
+    sh    $t5, 0($a3)
+    addiu $a0, $a0, 2
+    addiu $t3, $t3, -1
+    bnez  $t3, 2b
+    addiu $a3, $a3, 2
+    bnez  $t2, 1b
+    nop
+9:  lw    $ra, 16($sp)
+    addiu $sp, $sp, 24
+    j     INIT
+    nop
+wcopy:                           # a2 words from a1 to a0 (both advanced); clobbers v1
+    lw    $v1, 0($a1)
+    addiu $a1, $a1, 4
+    addiu $a2, $a2, -1
+    sw    $v1, 0($a0)
+    bnez  $a2, wcopy
+    addiu $a0, $a0, 4
+    jr    $ra
+    nop
+    .globl ene_list
+ene_list:
+    lui   $t0, MUS_HI
+    lbu   $v0, MUS_E($t0)
+    lui   $t0, LIST_HI
+    addiu $t0, $t0, LIST_LO      # the list
+    bnez  $v0, 8f                # the Saturn's enemies: nothing to do
+    move  $v0, $zero
+    lbu   $t1, LEN-1($t0)        # pending flag
+    addiu $t9, $t0, LEN
+    beqz  $t1, 7f
+    nop
+    sb    $zero, LEN-1($t0)
+    lbu   $t2, LEN-2($t0)        # records added
+    lbu   $t3, LEN-3($t0)        # mask bytes
+    addiu $t4, $t9, -3
+    subu  $t4, $t4, $t2          # their positions
+    addiu $t5, $zero, -4
+    and   $t5, $t4, $t5
+    sll   $t6, $t2, 3
+    subu  $t5, $t5, $t6          # the added records
+    subu  $t6, $t5, $t3          # the mask
+    move  $t7, $t0
+    move  $t8, $t0
+    move  $a0, $zero
+1:  lbu   $a1, 3($t7)            # removals, forward: t7 reads, t8 writes
+    ori   $a2, $zero, 0xff
+    beq   $a1, $a2, 3f           # the terminator
+    srl   $a2, $a0, 3
+    addu  $a2, $t6, $a2
+    lbu   $a2, 0($a2)
+    andi  $a3, $a0, 7
+    srlv  $a2, $a2, $a3
+    andi  $a2, $a2, 1
+    bnez  $a2, 2f
+    addiu $a0, $a0, 1
+    lw    $a1, 0($t7)
+    lw    $a2, 4($t7)
+    sw    $a1, 0($t8)
+    sw    $a2, 4($t8)
+    addiu $t8, $t8, 8
+2:  b     1b
+    addiu $t7, $t7, 8
+3:  sll   $a1, $t2, 3
+    addu  $a1, $t8, $a1          # the new terminator's slot
+    lw    $a2, 0($t7)
+    lw    $a3, 4($t7)
+    sw    $a2, 0($a1)
+    sw    $a3, 4($a1)
+4:  beqz  $t2, 7f                # insertions, backward: a1 = the slot written, t8 = above the next kept record
+    addiu $a1, $a1, -8
+    addu  $a2, $t4, $t2
+    lbu   $a2, -1($a2)
+    subu  $a3, $a1, $t0
+    srl   $a3, $a3, 3
+    bne   $a2, $a3, 5f
+    nop
+    addiu $t2, $t2, -1
+    sll   $a3, $t2, 3
+    b     6f
+    addu  $a3, $t5, $a3
+5:  addiu $t8, $t8, -8
+    move  $a3, $t8
+6:  lw    $a2, 0($a3)
+    lw    $v1, 4($a3)
+    sw    $a2, 0($a1)
+    b     4b
+    sw    $v1, 4($a1)
+7:  ori   $v0, $zero, 1
+8:  jr    $ra
+    nop
+'''
+    for k in sorted(v, key=len, reverse=True): t = re.sub(r'\b%s\b' % k, str(v[k]), t)
+    return t
+
+@_memo
+def ene_block(L, rec, workdir=None):
+    """(bytes, symbols) of ene_asm assembled for ENE_BASE."""
+    import tempfile
+    wd = os.path.join(workdir or tempfile.mkdtemp(prefix='mm8e_'), 'ene'); os.makedirs(wd, exist_ok=True)
+    data, sy = _m8w_asm(ene_asm(L, rec), ENE_BASE, wd, 'ene')
+    assert sy['ene_stage'] == ENE_BASE and ENE_BASE + len(data) <= ENE_END, hex(ENE_BASE + len(data))
+    return data, sy
 
 # ---- Water effects (item 8): the intro's caustic backdrop. The Saturn's STAGE00 layer 1 (the backdrop behind the map,
 # grid chunk 1) carries a net of light lines on screens 70 (row 5) and 72-78 (row 4), x 0x800-0xEFF, y 0x400-0x5FF:
@@ -2091,7 +2540,7 @@ def build_m4_overlay(ovl, vf_addr, workdir=None):
     p5 = relocate_p5_table(out, 'STAGE09', [sy['p5_alarm']], (len(out) + 0xF) & ~0xF)
     assert base + len(out) <= vf_addr, f'STAGE09 overlay ends at {base + len(out):#x}, past the music entries at {vf_addr:#x}'
     vf_off = vf_addr - base
-    out += bytes(vf_off - len(out)) + bytes(12 * 4)
+    out += bytes(vf_off - len(out)) + bytes(12 * BGM_VF_N)
     return out, dict(table=new_tab, code=code_base, cut_man=sy['cut_man'], p5_alarm=sy['p5_alarm'], p5_table=p5,
                      sat_data=sy['sat_data'], code_bytes=len(data), end=base + len(out), stub=stub, csrc=path,
                      helpers=len(port.used_helpers), vf_off=vf_off)
@@ -2130,20 +2579,25 @@ WATER_CUSTOM = {0x06009DC2: WATER_NOP % (0x06009DC2, 'VDP2 VRAM fill: nothing to
 class WaterPort(BossPort):
     """Saturn addresses of the water object mapped to PSX expressions (WATER_MEM), any access size."""
     def _mem(self, v):
+        """C expression for a Saturn address inside a water-effect memory region, or None."""
         for lo, hi, p, nm in WATER_MEM:
             if lo <= v < hi: return f'({p} + {v - lo:#x})'
         return None
     def region(self, v):
+        """Index of the water-effect memory region containing a Saturn address, or None."""
         for k, (lo, hi, p, nm) in enumerate(WATER_MEM):
             if lo <= v < hi: return k
         return None
     def value(self, v, a):
+        """Translate a Saturn constant to C, trying the water-effect regions before the boss rules."""
         r = self._mem(v) if _addr_like(v) else None
         return r if r is not None else BossPort.value(self, v, a)
     def const_addr(self, sat, size, kind, a):
+        """C expression for a constant address, trying the water-effect regions before the boss rules."""
         r = self._mem(sat)
         return r if r is not None else BossPort.const_addr(self, sat, size, kind, a)
     def cx_addr(self, B, sat, size, kind, a, expr, disp):
+        """C expression for an indexed access; allowed when base and target are in the same water-effect region."""
         rb, rs = self.region(B), self.region(sat)
         if rb is not None and rb == rs: return f'({expr} + ({disp}))'
         return BossPort.cx_addr(self, B, sat, size, kind, a, expr, disp)
@@ -2179,7 +2633,7 @@ M8W_RENDER_C = r'''/* README item 8 (water effects): the PSX side of the Saturn'
      tiles is shifted line by line with wrap-around, with table A / table B.
    The copy packets live in the unused end of the pristine screen buffer (m8w_buf, two buffers up to w_lst; the water
    stages' screen chunks end below 0x801A1040); NWORDS covers the most copies a frame can need, so no pass is skipped. Ordering-table nodes stay <= 16 words. The renderer reaches the hook
-   through a resident dispatcher (M8W_DISP_ASM) that the first water frame installs. */
+   through the resident dispatcher in RES_ASM, written into the EXE image at build time (nothing is installed at run time). */
 typedef signed char s8; typedef unsigned char u8; typedef short s16; typedef unsigned short u16;
 typedef int s32; typedef unsigned int u32;
 
@@ -2345,6 +2799,7 @@ disp_end:                        # the renderer's return: hook(scratch, 0xFF, 0,
 '''
 
 def _m8w_asm(text, base, wd, name):
+    """Assemble and link MIPS assembly text at base inside workdir and return the linked image."""
     import subprocess
     s, o, elf, ld = (os.path.join(wd, name + x) for x in ('.S', '.o', '.elf', '.ld'))
     open(s, 'w').write(text)
@@ -2353,22 +2808,210 @@ def _m8w_asm(text, base, wd, name):
     subprocess.run([LD, '-EL', '-T', ld, o, '-o', elf], check=True)
     return elf_image(elf)
 
+# README item 11: the music version (PSX or Saturn) of every level. A global choice G, set on a boot screen shown once
+# per power-on between the Capcom logo and the intro movie (front-end mode 0), and one override per stage-select
+# portrait (follow G / PSX / Saturn, flipped with Select on the stage select), all kept until power-off. A level's
+# setting covers all of its music from the x on its portrait (the boss-intro banner's jingle, music 0x22, included)
+# until the stage select is back; the stage select, the title and everything before them follow G. The switch is the
+# Tengu Man method for every music number: mus_apply rewrites the file-table entries 0x17 + n (n < 0x46) to the PSX
+# file or the converted Saturn bank and marks a loaded copy unloaded when its entry changes (02k §Selection).
+# State and tables live in play_bgm's former file-number table (MUS_DATA, 0x46 words in the EXE image): since
+# patch_music_hook play_bgm computes the file number itself and the bonus overlay's voice test does the same, so the
+# table has no reader left (`verify`); being part of the EXE file, it holds the build's values at every power-on.
+MUS_DATA = 0x80137714
+MUS_N = 0x46                                    # music numbers with a file-table entry (= PSX_BGM_FIRST_NEW)
+MUS_G, MUS_BOOTED, MUS_OV, MUS_PSXBASE, MUS_SATBASE, MUS_PSXSEC = 0, 1, 4, 0x14, 0x18, 0x1C   # byte offsets
+MUS_SATSEC = MUS_PSXSEC + MUS_N                 # u8 x MUS_N each: sectors of every PSX file / Saturn bank (0 = none)
+MUS_CODE = (MUS_DATA + MUS_SATSEC + MUS_N + 15) & ~15    # the boot hook (mus_boot_block) after the tables (.text: 16-aligned)
+MUS_END = MUS_DATA + 4 * MUS_N
+MUS_LEVELS = tuple(range(11)) + (0x0E,)        # stage-select cursor values with a toggle (= their stage numbers): the
+                                                # intro stage 0, the eight Robot Masters 1-8, Duo's stage 9, the Wily
+                                                # castle 0x0A, Dr. Light's lab 0x0E
+MUS_DUO = 9
+MUS_MODE0 = 0x8013791C                          # front-end mode table, entry 0 = 0x800FEB10 (the intro movie)
+MUS_FE_INTRO = 0x800FEB10
+MUS_TITLE_CALL = 0x800FEC60                     # title setup: jal play_bgm sync (a0 = 0x10 in the delay slot)
+MUS_SS_CALL = 0x800FFA08                        # stage-select init: jal play_bgm (a0 = 0 in the delay slot)
+MUS_DUO_SET = 0x80100ABC                        # sequencer, phases 2 and 3: ori v0, zero, 9 (then lui at; sb v0 = stage); Duo's stage started automatically follows G
+PSX_PLAY_BGM_SYNC, PSX_PLAY_BGM = 0x800FCA4C, 0x800FCB80
+PSX_OVL_LOAD, PSX_LOAD_DONE, PSX_YIELD, PSX_BANK_NUM = 0x800FC648, 0x800FC1E0, 0x800F7ECC, 0x801D28F8
+
+def mus_asm():
+    """Assembly of item 11's resident routines (appended to RES_ASM): mus_apply / mus_g_then (the entries) and the
+    three hooks title_bgm, ss_bgm, duo_set (each applies the global choice)."""
+    hl = lambda a: hi_lo(a)
+    v = dict(MUS_HI=hl(MUS_DATA)[0], MUS_LO=hl(MUS_DATA)[1], FT_HI=hl(PSX_FILETAB + 12 * 0x17)[0], FT_LO=hl(PSX_FILETAB + 12 * 0x17)[1],
+             BN_HI=hl(PSX_BANK_NUM)[0], BN_LO=hl(PSX_BANK_NUM)[1], SYNC_HI=hl(PSX_PLAY_BGM_SYNC)[0], SYNC_LO=hl(PSX_PLAY_BGM_SYNC)[1],
+             BGM_HI=hl(PSX_PLAY_BGM)[0], BGM_LO=hl(PSX_PLAY_BGM)[1], G=MUS_G, DUO=MUS_OV + MUS_DUO, PB=MUS_PSXBASE, SB=MUS_SATBASE,
+             PS=MUS_PSXSEC, SS=MUS_SATSEC, T5=MUS_SATSEC + PSX_TENGU_MUSIC, TENGU=PSX_TENGU_MUSIC, N=MUS_N)
+    t = r'''
+# ---- README item 11: every music file-table entry 0x17 + n (n < N) = the PSX file (flag a1 = 0) or the converted
+# Saturn bank where there is one (a1 = 1); an entry that changes while its music is loaded marks it unloaded (play_bgm
+# then reads it again). The PSX files lie back to back from PB (PS = their sectors), the Saturn banks from SB: the
+# Tengu Man bank (music TENGU) first, then the others by music number (SS = their sectors, 0 = no bank). Returns to t9;
+# keeps a0 and ra. Clobbers at, v0, v1, a1-a3, t0-t8.
+mus_core:
+    lui   $t0, MUS_HI
+    addiu $t0, $t0, MUS_LO
+    lw    $t1, PB($t0)
+    lw    $t2, SB($t0)
+    lbu   $t3, T5($t0)
+    lui   $t4, FT_HI
+    addiu $t4, $t4, FT_LO
+    addu  $t3, $t2, $t3
+    lui   $t8, BN_HI
+    lbu   $t8, BN_LO($t8)
+    move  $t5, $zero
+1:  addu  $t6, $t0, $t5
+    lbu   $t7, PS($t6)
+    lbu   $a2, SS($t6)
+    move  $v0, $t1
+    move  $v1, $t7
+    beqz  $a2, 2f
+    addu  $t1, $t1, $t7
+    xori  $a3, $t5, TENGU
+    beqz  $a3, 3f
+    move  $a3, $t2
+    move  $a3, $t3
+    addu  $t3, $t3, $a2
+3:  beqz  $a1, 2f
+    nop
+    move  $v0, $a3
+    move  $v1, $a2
+2:  lw    $a3, 0($t4)
+    sll   $v1, $v1, 11
+    beq   $a3, $v0, 4f
+    nop
+    sw    $v0, 0($t4)
+    sw    $v1, 4($t4)
+    bne   $t8, $t5, 4f
+    ori   $a3, $zero, 0xff
+    lui   $at, BN_HI
+    sb    $a3, BN_LO($at)
+4:  addiu $t5, $t5, 1
+    sltiu $a3, $t5, N
+    bnez  $a3, 1b
+    addiu $t4, $t4, 12
+    jr    $t9
+    nop
+    .globl mus_apply
+mus_apply:                       # C: mus_apply(any, flag)
+    b     mus_core
+    move  $t9, $ra
+    .globl mus_g_then
+mus_g_then:                      # the global choice, then jump to t9 (a0 and ra kept)
+    lui   $a1, MUS_HI
+    b     mus_core
+    lbu   $a1, MUS_LO+G($a1)
+    .globl title_bgm
+title_bgm:                       # the title setup's play_bgm sync (title music): the global choice first
+    lui   $t9, SYNC_HI
+    b     mus_g_then
+    addiu $t9, $t9, SYNC_LO
+    .globl ss_bgm
+ss_bgm:                          # the stage-select init's play_bgm (its music): the global choice first
+    lui   $t9, BGM_HI
+    b     mus_g_then
+    addiu $t9, $t9, BGM_LO
+    .globl duo_set
+duo_set:                         # sequencer, Duo's stage started without the stage select (after the first four Robot
+    lui   $t9, %hi(duo_ret)      # Masters): the global choice, as at a new game (a level's override counts only from
+    b     mus_g_then             # its portrait); then v0 = 9 and at = 0x801C0000 as the replaced code leaves them
+    addiu $t9, $t9, %lo(duo_ret)
+duo_ret:
+    ori   $v0, $zero, DUO_STAGE
+    jr    $ra
+    lui   $at, 0x801c
+'''
+    v['DUO_STAGE'] = MUS_DUO
+    for k in sorted(v, key=len, reverse=True): t = re.sub(r'\b%s\b' % k, str(v[k]), t)
+    return t
+
+def mus_boot_asm(boot_screen):
+    """The boot hook (front-end mode table entry 0) for MUS_CODE: once per power-on, load DEMO.BIN (overlay 0, as the
+    title setup does) and run its boot screen (`boot_screen`, in the ticker code), then the game's mode 0 (the intro)."""
+    hl = lambda a: hi_lo(a)
+    return r'''
+    .set noreorder
+    .set noat
+    .text
+    .globl mus_boot
+mus_boot:
+    lui   $t0, %d
+    lbu   $v0, %d($t0)
+    addiu $sp, $sp, -24
+    bnez  $v0, 9f
+    sw    $ra, 16($sp)
+    ori   $v0, $zero, 1
+    sb    $v0, %d($t0)
+    jal   %#x
+    move  $a0, $zero
+1:  jal   %#x
+    nop
+    bnez  $v0, 2f
+    nop
+    jal   %#x
+    ori   $a0, $zero, 1
+    b     1b
+    nop
+2:  jal   %#x
+    nop
+9:  lw    $ra, 16($sp)
+    j     %#x
+    addiu $sp, $sp, 24
+''' % (hl(MUS_DATA)[0], hl(MUS_DATA)[1] + MUS_BOOTED, hl(MUS_DATA)[1] + MUS_BOOTED, PSX_OVL_LOAD, PSX_LOAD_DONE, PSX_YIELD,
+       boot_screen, MUS_FE_INTRO)
+
 @_memo
 def resident_block(workdir=None):
-    """(bytes, symbols) of RES_ASM assembled for RES_BASE."""
+    """(bytes, symbols) of RES_ASM + item 11's routines (mus_asm) assembled for RES_BASE."""
     import tempfile
     wd = os.path.join(workdir or tempfile.mkdtemp(prefix='mm8r_'), 'resident'); os.makedirs(wd, exist_ok=True)
-    data, sy = _m8w_asm(RES_ASM, RES_BASE, wd, 'resident')
+    data, sy = _m8w_asm(RES_ASM + mus_asm(), RES_BASE, wd, 'resident')
     assert sy['disp_table'] == RES_DISP_TABLE, 'unexpected resident layout'
     assert RES_BASE + len(data) <= RES_END, hex(RES_BASE + len(data))
     return data, sy
 
-def resident_writes(disc, workdir=None):
+def mus_boot_block(boot_screen, workdir=None):
+    """(bytes, symbols) of the boot hook assembled for MUS_CODE."""
+    import tempfile
+    wd = os.path.join(workdir or tempfile.mkdtemp(prefix='mm8r_'), 'mus_boot'); os.makedirs(wd, exist_ok=True)
+    data, sy = _m8w_asm(mus_boot_asm(boot_screen), MUS_CODE, wd, 'mus_boot')
+    assert sy['mus_boot'] == MUS_CODE and MUS_CODE + len(data) <= MUS_END, hex(MUS_CODE + len(data))
+    return data, sy
+
+def mus_tables(od, tengu, sat):
+    """Item 11's data block (MUS_DATA .. MUS_CODE) for a build: G = PSX, nothing booted, no overrides; the PSX music
+    files' first LBA and sectors from the original disc `od` (they lie back to back, whole sectors); the Saturn banks'
+    first LBA (tengu = (LBA, size) of the Tengu Man bank) and sectors (sat = {music: (LBA, size)}, placed right after
+    it by music number)."""
+    ents = [od.file_entry(0x17 + m) for m in range(MUS_N)]
+    assert MUS_N == PSX_BGM_FIRST_NEW and all(e[1] % 2048 == 0 and e[1] // 2048 < 256 for e in ents)
+    assert all(ents[m + 1][0] == ents[m][0] + ents[m][1] // 2048 for m in range(MUS_N - 1)), 'PSX music files not back to back'
+    ss = [0] * MUS_N
+    assert tengu[1] % 2048 == 0 and PSX_TENGU_MUSIC not in sat
+    ss[PSX_TENGU_MUSIC] = tengu[1] // 2048
+    nxt = tengu[0] + ss[PSX_TENGU_MUSIC]
+    for m in sorted(sat):
+        lba, size = sat[m]
+        assert m < MUS_N and lba == nxt and size % 2048 == 0 and 0 < size // 2048 < 256, hex(m)
+        ss[m] = size // 2048; nxt += ss[m]
+    out = bytearray(MUS_CODE - MUS_DATA)
+    struct.pack_into('<2I', out, MUS_PSXBASE, ents[0][0], tengu[0])
+    out[MUS_PSXSEC:MUS_PSXSEC + MUS_N] = bytes(e[1] // 2048 for e in ents)
+    out[MUS_SATSEC:MUS_SATSEC + MUS_N] = bytes(ss)
+    out[ENE_E] = ENE_DEFAULT                            # item 13: the enemies at power-on
+    return bytes(out)
+
+def resident_writes(disc, tengu, sat, boot_screen, workdir=None):
     """[(EXE address, bytes)] of patch_resident, computed from the original EXE of `disc` (also used by check_build):
-    the resident code (RES_ASM) in the EXE image's empty tail and the layer renderer's three `jal link` and its final
-    `jr ra` (water dispatcher)."""
+    the resident code (RES_ASM + mus_asm) in the EXE image's empty tail and the layer renderer's three `jal link` and its
+    final `jr ra` (water dispatcher); item 11: its tables and the boot hook in MUS_DATA (mus_tables: tengu / sat = the
+    Saturn banks as placed), the front-end mode table's entry 0 = the boot hook (boot_screen = its address in the ticker
+    code), and the title's, the stage select's and the sequencer's Duo calls pointed at title_bgm / ss_bgm / duo_set."""
     w = lambda ws: struct.pack('<%dI' % len(ws), *ws)
     jal = lambda t: 3 << 26 | (t >> 2) & 0x3FFFFFF
+    rd = lambda a: disc.exe_words(a, 1)[0]
     data, sy = resident_block(workdir)
     assert not any(disc.exe_read(RES_BASE, RES_END - RES_BASE)), 'EXE tail not empty (already patched?)'
     out = [(RES_BASE, data)]
@@ -2377,13 +3020,31 @@ def resident_writes(disc, workdir=None):
     rets = [M8W_RR + 4 * k for k, x in enumerate(rr) if x == 0x03E00008]
     assert len(sites) == 3 and len(rets) == 1, 'unexpected layer renderer'
     out += [(a, w([jal(sy['disp_link'])])) for a in sites] + [(rets[0], w([2 << 26 | (sy['disp_end'] >> 2) & 0x3FFFFFF]))]
+    # item 11 (the words replaced are the game's, checked as assembled from their addresses)
+    assert disc.exe_words(MUS_DATA, MUS_N) == [0x17 + m for m in range(MUS_N)], 'play_bgm file-number table'
+    assert rd(MUS_MODE0) == MUS_FE_INTRO and rd(MUS_TITLE_CALL) == jal(PSX_PLAY_BGM_SYNC) and rd(MUS_TITLE_CALL + 4) == m_i(0x0D, 0, 4, 0x10)
+    assert rd(MUS_SS_CALL) == jal(PSX_PLAY_BGM) and rd(MUS_SS_CALL + 4) == m_r(0, 0, 4, 0, 0x21)
+    assert rd(MUS_DUO_SET) == m_i(0x0D, 0, 2, MUS_DUO) and rd(MUS_DUO_SET + 4) == m_i(0x0F, 0, 1, 0x801C) and rd(MUS_DUO_SET + 8) == m_i(0x28, 1, 2, 0x336E)
+    boot, bsy = mus_boot_block(boot_screen, workdir)
+    out += [(MUS_DATA, mus_tables(disc, tengu, sat)), (MUS_CODE, boot), (MUS_MODE0, w([bsy['mus_boot']])),
+            (MUS_TITLE_CALL, w([jal(sy['title_bgm'])])), (MUS_SS_CALL, w([jal(sy['ss_bgm'])])), (MUS_DUO_SET, w([jal(sy['duo_set'])]))]
+    # item 13: its code over EXE code nothing reaches, the stage start's loader call and the demo init call pointed at it
+    assert fp(disc.exe_read(ENE_AREA[0], ENE_AREA[1] - ENE_AREA[0])) == ENE_FP, 'item 13 code area'
+    assert rd(PSX_STAGE_DEST + 4 * 0xA) == ENE_LIST and rd(PSX_STAGE_DEST + 4 * 0x11) == ENE_DEMO_REC
+    assert rd(ENE_STAGE_CALL) == jal(ENE_LOADER) and rd(ENE_STAGE_CALL + 4) == 0
+    assert rd(ENE_DEMO_CALL) == jal(ENE_DEMO_INIT) and rd(ENE_DEMO_CALL + 4) == 0
+    L = len(pac_chunks('psx', 'STAGE00')[0xA])
+    ene, esy = ene_block(L, ENE_DEMO_REC, workdir)
+    out += [(ENE_BASE, ene), (ENE_STAGE_CALL, w([jal(esy['ene_stage'])])), (ENE_DEMO_CALL, w([jal(esy['ene_demo'])]))]
+    sy = dict(sy, **esy)
     return out, sy
 
-def patch_resident(disc, workdir=None):
+def patch_resident(disc, tengu, sat, boot_screen, workdir=None):
     """EXE: resident_writes (the resident code and the game's code pointed at it, on the disc). Returns info."""
-    ws, sy = resident_writes(disc, workdir)
+    ws, sy = resident_writes(disc, tengu, sat, boot_screen, workdir)
     for a, b in ws: disc.exe_write(a, b)
-    return dict(res_end=RES_BASE + len(ws[0][1]), res_disp_link=sy['disp_link'], res_disp_end=sy['disp_end'])
+    return dict(res_end=RES_BASE + len(ws[0][1]), res_disp_link=sy['disp_link'], res_disp_end=sy['disp_end'],
+                mus_apply=sy['mus_apply'], mus_boot=MUS_CODE)
 
 def m8w_disp_cfg(disc, wd):
     """m8w_cfg.c: the address of the resident dispatcher's hook table."""
@@ -2453,6 +3114,84 @@ def sat_music_banks():
     progress('music', len(items), len(items), f'Saturn music {len(items)}/{len(items)}')
     return out
 
+def _music_bank_jobs():
+    """Worker processes for the release's Saturn banks: one per CPU, at most 8 (each holds its own caches);
+    MM8_JOBS overrides (1 = convert them in this process)."""
+    try: n = int(os.environ.get('MM8_JOBS', '0'))
+    except ValueError: n = 0
+    return n if n >= 1 else max(1, min(os.cpu_count() or 1, 8))
+
+def _music_bank_worker():
+    """A worker of sat_music_banks_parallel: reads "bank file<TAB>result path" lines on stdin, converts each bank as
+    sat_music_banks does, pickles the whole build_music_bank result to the path and answers "ok <bank file>"."""
+    import pickle
+    for line in sys.stdin:
+        line = line.rstrip('\r\n')
+        if not line: break
+        f, path = line.split('\t')
+        r = build_music_bank(f, psx_sfx=True)
+        with open(path + '.part', 'wb') as fo: pickle.dump(r, fo, protocol=4)
+        os.replace(path + '.part', path)
+        sys.stdout.write('ok ' + f + '\n'); sys.stdout.flush()
+
+def sat_music_banks_parallel(jobs, tmpdir):
+    """sat_music_banks with the banks converted by `jobs` worker processes (this file run as `_music-bank-worker`;
+    plain subprocesses, so the bundle needs no multiprocessing). Each bank is built exactly as in sat_music_banks, so
+    the result is the same; the results also go into the build_cache, so check_build does not convert them again.
+    A bank no worker finished (a worker that could not start or stopped) is converted here afterwards."""
+    items = sorted(sat_music_numbers().items())
+    if jobs <= 1 or len(items) < 2: return sat_music_banks()
+    import subprocess, threading, queue, pickle, time
+    todo = queue.Queue()
+    for it in items: todo.put(it)
+    res, failed, lock = {}, [], threading.Lock()
+    cmd = [sys.executable] + subprocess._args_from_interpreter_flags() + [os.path.abspath(__file__), '_music-bank-worker']
+    def run(k):
+        """One worker: hand it banks until none are left; stop at the first problem (its banks go back to the queue)."""
+        err = open(os.path.join(tmpdir, f'bank_worker_{k}.err'), 'w')
+        try:
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True)
+        except OSError:
+            err.close(); return
+        try:
+            while True:
+                try: n, f = todo.get_nowait()
+                except queue.Empty: break
+                path = os.path.join(tmpdir, f'bank_{n:02x}.pkl')
+                try:
+                    p.stdin.write(f'{f}\t{path}\n'); p.stdin.flush()
+                    ok = p.stdout.readline().strip() == 'ok ' + f
+                    if ok:
+                        with open(path, 'rb') as fi: r = pickle.load(fi)
+                        os.remove(path)
+                except (OSError, EOFError, pickle.UnpicklingError):
+                    ok = False
+                if not ok:
+                    with lock: failed.append((n, f))
+                    break
+                with lock: res[n] = (f, r)
+        finally:
+            try: p.stdin.close()
+            except OSError: pass
+            try: p.wait(timeout=30)
+            except subprocess.TimeoutExpired: p.kill()
+            err.close()
+    threads = [threading.Thread(target=run, args=(k,), daemon=True) for k in range(min(jobs, len(items)))]
+    for t in threads: t.start()
+    while any(t.is_alive() for t in threads):
+        with lock: d = len(res)
+        progress('music', d, len(items), f'Saturn music {d}/{len(items)}')
+        time.sleep(0.25)
+    out = {}
+    for n, f in items:
+        if n in res:
+            _memo_store(build_music_bank, res[n][1], f, psx_sfx=True); out[n] = res[n][1][0]
+        else:
+            progress('music', len(out), len(items), f'Saturn music {len(out)}/{len(items)}')
+            out[n] = build_music_bank(f, psx_sfx=True)[0]
+    progress('music', len(items), len(items), f'Saturn music {len(items)}/{len(items)}')
+    return out
+
 def build_image(src_bin, out_bin, workdir=None, extra_patches=(), saturn_music=None):
     """The current patch on a raw PSX track 1 (all in place, sector EDC/ECC fixed):
       - track 1 extended by PSX_EXTEND_SECTORS empty sectors (extend_track1);
@@ -2472,6 +3211,7 @@ def build_image(src_bin, out_bin, workdir=None, extra_patches=(), saturn_music=N
       - the last credits page gets "BONUS MODE (L1+R1+START BUTTON)" (ENDING.PAC in place, patch_m8_credits);
       - the boss-intro name as on the Saturn: orange-gold, the Saturn's letters (SELECT.PAC in place, patch_m8_name_color);
       - Proto Man's whistle at its recorded speed in PBGM35, as in PBGM3E and on the Saturn (in place, patch_m8_whistle);
+      - Wily Appear's PBGM3F with PBGM3D's instrument sample for its VAG 1, as on the Saturn (in place, patch_wily_appear);
       - the HUD's head icon and lives digit at the Saturn's positions, each moved 1 px (EXE, patch_m8_hud_head);
       - the attract demos = the Saturn's: placement lists and converted demo records (PDEMO00-04.PAC in place, patch_m8_demos);
       - the intro's caustic backdrop (layer 1 below the water line) from the Saturn (STAGE00 / PDEMO00.PAC in place,
@@ -2497,10 +3237,14 @@ def build_image(src_bin, out_bin, workdir=None, extra_patches=(), saturn_music=N
     progress('build', 0, 6, 'Building the image')
     pbgm46, binfo = build_boss_intro_bank('WOOD1.PAC')
     pbgm47, finfo = build_music_bank('WOOD2.PAC')
-    new, info = build_m2_overlay(disc.read(*PSX_STAGE08_ENTRY[:2]), workdir, 2)
+    sat46, s46 = build_appear_bank('WOOD1.PAC', pbgm46)          # music 0x46 with Saturn music (placed after the others)
+    sat48, s48 = build_appear_bank('CUT1.PAC', build_boss_intro_bank('CUT1.PAC')[0])
+    bgm = bgm_sel_blob(workdir)
+    new, info = build_m2_overlay(disc.read(*PSX_STAGE08_ENTRY[:2]), workdir, BGM_VF_N)
+    assert Psx.OVL_BASE + info['vf_off'] == M7E_MUSIC_VF and len(new) == info['vf_off'] + 12 * BGM_VF_N
+    new += bytes(BGM_SEL - Psx.OVL_BASE - len(new)) + bgm
     lba46 = nxt + sectors(len(new)); lba47 = lba46 + sectors(len(pbgm46))
     vf = [(lba46, len(pbgm46), 4), (lba47, len(pbgm47), 4)]                                  # music 0x46/0x47
-    new[info['vf_off']:info['vf_off'] + 24] = struct.pack('<6I', *vf[0], *vf[1])
     info['overlay_sectors'] = place_overlay(disc, PSX_STAGE08_FILE, bytes(new), 'OVL/STAGE08.BIN', nxt)
     info.update(new_lba=nxt, new_size=len(new), pbgm46_lba=lba46, pbgm46_size=len(pbgm46),
                 pbgm46_sectors=place_file(disc, lba46, pbgm46), **{'bank_' + k: v for k, v in binfo.items()})
@@ -2513,11 +3257,15 @@ def build_image(src_bin, out_bin, workdir=None, extra_patches=(), saturn_music=N
     ovl09 = disc.read(e09[0], e09[1])
     assert md5_bytes(ovl09) == KNOWN_MD5[('psx', 'OVL/STAGE09.BIN')], 'unexpected STAGE09 overlay (already patched?)'
     new9, info9 = build_m4_overlay(ovl09, Psx.OVL_BASE + info['vf_off'], workdir)
+    new9 += bytes(BGM_SEL - Psx.OVL_BASE - len(new9)) + bgm
     pbgm48, i48 = build_boss_intro_bank('CUT1.PAC')       # music 0x48: CUT1 on PBGM29
     pbgm49, i49 = build_music_bank('CUT2.PAC')            # music 0x49: CUT2 converted whole
     lba48 = nxt + sectors(len(new9)); lba49 = lba48 + sectors(len(pbgm48))
     vf += [(lba48, len(pbgm48), 4), (lba49, len(pbgm49), 4)]                                 # music 0x48/0x49
-    new9[info9['vf_off']:info9['vf_off'] + 48] = struct.pack('<12I', *[x for e in vf for x in e])
+    # both overlays: the four entries now, the PSX / Saturn pairs of 0x46 / 0x48 once the Saturn ones are placed
+    new[info['vf_off']:info['vf_off'] + 48] = new9[info9['vf_off']:info9['vf_off'] + 48] = struct.pack('<12I', *[x for e in vf for x in e])
+    assert info9['vf_off'] == info['vf_off']                                                 # one vf0 for every stage
+    disc.write(info['new_lba'], info['vf_off'], new[info['vf_off']:info['vf_off'] + 48])      # STAGE08 is placed already
     info.update({'ovl09_' + k: v for k, v in info9.items()}, ovl09_lba=nxt, ovl09_size=len(new9),
                 ovl09_sectors=place_moved_file(disc, PSX_STAGE09_FILE, bytes(new9), 'OVL/STAGE09.BIN', nxt))
     assert lba48 == nxt + info['ovl09_sectors']
@@ -2534,6 +3282,11 @@ def build_image(src_bin, out_bin, workdir=None, extra_patches=(), saturn_music=N
     for m in sorted(saturn_music):
         sat[m] = (nxt, len(saturn_music[m])); nxt += place_file(disc, nxt, saturn_music[m])
     info['sat_music_sectors'] = sum(sectors(v[1]) for v in sat.values())
+    lb46 = nxt; nxt += place_file(disc, nxt, sat46); lb48 = nxt; nxt += place_file(disc, nxt, sat48)   # music 0x46 / 0x48, Saturn
+    pairs = struct.pack('<12I', lba46, len(pbgm46), 4, lb46, len(sat46), 4, lba48, len(pbgm48), 4, lb48, len(sat48), 4)
+    for ol in (info['new_lba'], info['ovl09_lba']): disc.write(ol, info['vf_off'] + 48, pairs)
+    info.update(sat46_lba=lb46, sat46_size=len(sat46), sat48_lba=lb48, sat48_size=len(sat48), pbgm46_lead=binfo['lead'],
+                **{'sat46_' + k: v for k, v in s46.items() if k not in ('layers', 'sfx', 'size')})
     m7 = patch_m7a(disc, nxt, workdir, info['vf0'], (m8t['tengu_lba'], m8t['tengu_size']), sat); nxt += m7['m7_sectors']          # M7a/M7b: title BONUS MODE, bonus overlay, SLABO
     info.update({'m7_' + k: v for k, v in m7.items()})
     progress('build', 3, 6, 'Building the image')
@@ -2546,14 +3299,15 @@ def build_image(src_bin, out_bin, workdir=None, extra_patches=(), saturn_music=N
     info.update(patch_m8_credits(disc))
     info.update(patch_m8_name_color(disc))
     info.update(patch_m8_whistle(disc))
+    info.update(patch_wily_appear(disc))
     info.update(patch_m8_hud_head(disc))
     info.update(patch_m8_demos(disc))
     info.update(patch_m8_caustics(disc))                                        # item 8: the intro's caustic backdrop
     progress('build', 4, 6, 'Building the image')
-    m8k = patch_m8_ticker(disc, nxt, (m8t['tengu_lba'], m8t['tengu_size']), workdir); nxt += m8k['tk_sectors']   # M8t4
+    m8k = patch_m8_ticker(disc, nxt, workdir); nxt += m8k['tk_sectors']   # M8t4 / item 11: stage-select toggles, boot screen
     info.update({'m8k_' + k: v for k, v in m8k.items()})
     m8w = patch_m8_water(disc, nxt, workdir); nxt += m8w['m8w_sectors']                # item 8: water effects
-    info.update(patch_resident(disc, workdir))                                  # resident code: water dispatcher, bonus exit, movie skip
+    info.update(patch_resident(disc, (m8t['tengu_lba'], m8t['tengu_size']), sat, m8k['boot_screen'], workdir))   # resident code: water dispatcher, item 11
     info.update({'m8w_' + k if not k.startswith('m8w') else k: v for k, v in m8w.items()})
     info.update(patch_music_spu_low(disc))
     info.update(patch_music_seq_room(disc))
@@ -2572,14 +3326,9 @@ def build_image(src_bin, out_bin, workdir=None, extra_patches=(), saturn_music=N
 
 SAT_MUSIC_SPARE = 256                 # sectors kept free past the Saturn banks for the overlays that follow
 
-def check_build(orig_bin, new_bin, demo_tail=None, saturn_music=None):
-    """Independent check of a build: every sector that differs from the original (after the track-1 insertion) has a
-    valid MSF header for its position, Mode 2 Form 1 and valid EDC/ECC (inserted sectors included; track 1's moved last
-    sector unchanged apart from its header);
-    the stage overlays' music entries 0x46-0x49 point at files equal to freshly built PBGM46-49. demo_tail(disc,
-    want_len, demo) -> info: accepts code appended to DEMO.BIN (none in the release build). saturn_music: the converted
-    Saturn banks the build placed (None = sat_music_banks()). Returns a dict (raises AssertionError on a failure)."""
-    if saturn_music is None: saturn_music = sat_music_banks()
+def _check_build_sectors(new_bin, orig_bin):
+    """check_build: the changed sectors (MSF header, Mode 2 Form 1, EDC/ECC), the music 0x46-0x49 files and the Tengu
+    Man bank. Returns (S, disc, ins, n, out, tg, vf) for the later parts (n = the new image's bytes, out = the result)."""
     o = open(orig_bin, 'rb').read(); n = open(new_bin, 'rb').read(); S = 2352
     last = len(o) // S - 1; ins = (len(n) - len(o)) // S; assert ins > PSX_EXTEND_SECTORS and ins % 1024 == 0
     assert len(n) == len(o) + ins * S
@@ -2599,26 +3348,38 @@ def check_build(orig_bin, new_bin, demo_tail=None, saturn_music=None):
     for (k, sec), fixed in zip(to_fix, fix_m2f1_many([x for _, x in to_fix])):
         assert fixed == sec, f'EDC/ECC sector {k}'
     disc = RawDisc(new_bin)
-    vf = {}
+    vf, tails = {}, set()
+    vf0 = disc.exe_words(PSX_BGM_FILE_SITES[0] + 12, 1)[0] & 0xFFFF    # ori a0, zero, vf0
+    assert PSX_FILETAB + 12 * (vf0 + PSX_BGM_FIRST_NEW) == M7E_MUSIC_VF
     for idx in (PSX_STAGE08_FILE, PSX_STAGE09_FILE):
         lba, size, typ = disc.file_entry(idx); ovl = disc.read(lba, size)
         k = ovl.find(M2_MAGIC if idx == PSX_STAGE08_FILE else M4_MAGIC); assert k > 0
-        vf0 = disc.exe_words(PSX_BGM_FILE_SITES[0] + 12, 1)[0] & 0xFFFF    # ori a0, zero, vf0
-        for m in range(0x46, 0x4A if idx == PSX_STAGE09_FILE else 0x48):
-            a = PSX_FILETAB + 12 * (vf0 + m) - Psx.OVL_BASE
-            vf.setdefault(m, set()).add(struct.unpack('<3I', ovl[a:a + 12]))
-    want = {0x46: build_boss_intro_bank('WOOD1.PAC')[0], 0x47: build_music_bank('WOOD2.PAC')[0],
-            0x48: build_boss_intro_bank('CUT1.PAC')[0], 0x49: build_music_bank('CUT2.PAC')[0]}
+        a = M7E_MUSIC_VF - Psx.OVL_BASE
+        for m in range(BGM_VF_N):                  # music 0x46-0x49, then 0x46 PSX / Saturn, 0x48 PSX / Saturn
+            vf.setdefault(0x46 + m if m < 4 else ('pair', m - 4), set()).add(struct.unpack('<3I', ovl[a + 12 * m:a + 12 * m + 12]))
+        tails.add(ovl[BGM_SEL - Psx.OVL_BASE:])
+    p46, p48 = build_boss_intro_bank('WOOD1.PAC')[0], build_boss_intro_bank('CUT1.PAC')[0]
+    want = {0x46: p46, 0x47: build_music_bank('WOOD2.PAC')[0], 0x48: p48, 0x49: build_music_bank('CUT2.PAC')[0],
+            ('pair', 0): p46, ('pair', 1): build_appear_bank('WOOD1.PAC', p46)[0],
+            ('pair', 2): p48, ('pair', 3): build_appear_bank('CUT1.PAC', p48)[0]}
     for m, es in vf.items():
-        assert len(es) == 1, (hex(m), es)          # one vf0 for every stage: same entries in both overlays
+        assert len(es) == 1, (m, es)               # one vf0 for every stage: same entries in both overlays
         lba, size, typ = next(iter(es))
-        assert typ == 4 and size == len(want[m]) and disc.read(lba, size) == want[m], hex(m)
+        assert typ == 4 and size == len(want[m]) and disc.read(lba, size) == want[m], m
+    assert tails == {bgm_sel_blob()}, 'bgm_sel in the stage overlays'
+    assert next(iter(vf[('pair', 1)]))[0] >= disc.exe_words(MUS_DATA + MUS_SATBASE, 1)[0] > next(iter(vf[('pair', 0)]))[0]
+    vf = {m: e for m, e in vf.items() if not isinstance(m, tuple)}
     out = dict(sectors_checked=changed, music={hex(m): next(iter(e)) for m, e in sorted(vf.items())})
     tg = find_m8_tengu_bank(disc)                    # M8t3: the Saturn Tengu Man bank = a fresh build; the music-5
     assert tg is not None, 'Saturn Tengu Man bank'   # entry is the PSX's (default) or points at that bank
     e5 = disc.file_entry(PSX_TENGU_FILE)
     assert e5 == RawDisc(orig_bin).file_entry(PSX_TENGU_FILE) or e5 == (*tg, 4), 'music 5 file entry'
     out['tengu_bank'] = tg; out['tengu_saturn'] = e5[:2] == tg
+    return S, disc, ins, n, out, tg, vf
+
+def _check_build_layout(S, disc, ins, n, orig_bin, out):
+    """check_build: the full-disc layout (track 2 after the new track 1 and its pregap; entry 138, the ISO extents and
+    the PVD size moved by the inserted sectors). Returns (od,), the original disc."""
     # full-disc layout: with separate track files track 2 (END1.DA) starts after the new track 1 plus its
     # 150-sector pregap; entry 138, both ISO extents and the PVD size moved by the inserted sectors
     od = RawDisc(orig_bin); pv = lambda d: struct.unpack('<I', d.read(16, 84)[80:84])[0]
@@ -2657,13 +3418,15 @@ def check_build(orig_bin, new_bin, demo_tail=None, saturn_music=None):
         e = disc.file_entry(idx)
         assert disc.read(e[0], e[1]) == build_m8w_overlay(od, name, idx, lui)[0] and disc.iso_record(f'OVL/{name}.BIN')[2:] == (e[0], e[1]), name
     out['m8_water'] = [disc.file_entry(idx)[:2] for _, idx, _ in M8W_STAGES]
-    rw, _ = resident_writes(od)                            # resident code + the renderer's dispatcher words
-    for a, b in rw: assert disc.exe_read(a, len(b)) == b, f'resident write at {a:#x}'
     for a, n in ((RES_KEEP_TITLE_LOAD, 2), (RES_KEEP_MOVIE_SKIP, 7)):   # the title's DEMO.BIN load and the movie player: the game's own
         assert disc.exe_words(a, n) == od.exe_words(a, n), f'game code at {a:#x} changed'
     rr_new, rr_old = disc.exe_words(M8W_RR, M8W_RR_LEN // 4), od.exe_words(M8W_RR, M8W_RR_LEN // 4)
     assert sum(x != y for x, y in zip(rr_new, rr_old)) == 4, 'layer renderer: only the four dispatcher words change'
-    out['resident'] = [(hex(a), len(b)) for a, b in rw]
+    return od,
+
+def _check_build_patches(demo_tail, disc, od, out, saturn_music, tg, vf):
+    """check_build: the patched code and data: DEMO.BIN and its slot, the overlays' hooks, the layer renderer, the HUD;
+    adds to out."""
     # M7a: DEMO.BIN rebuilt; its virtual entry points at the bonus overlay. M8t4: the ticker code follows the M7 code and
     # DEMO.BIN sits in a PSX_DEMO_SLOT_M8K-sector slot in the free area (the rest of the slot zero but a test image's own tail)
     e8, o8 = disc.file_entry(PSX_DEMO_FILE), od.file_entry(PSX_DEMO_FILE)
@@ -2674,8 +3437,18 @@ def check_build(orig_bin, new_bin, demo_tail=None, saturn_music=None):
     want_demo, want_bonus, i7 = build_m7_overlays(od.read(*o8[:2]), None, pairs)
     demo = disc.read(*e8[:2])
     m7len = len(want_demo)
-    tail, ti = m8k_demo_tail(m7len, od.file_entry(PSX_TENGU_FILE)[:2], tg)
+    tail, ti = m8k_demo_tail(m7len)
+    bdata, _ = boot_data()                                 # item 11: the boot screen's data after DEMO.BIN's slot
+    vo = ti['boot_vf_off']
+    assert demo[m7len + vo:m7len + vo + 12] == struct.pack('<3I', e8[0] + PSX_DEMO_SLOT_M8K, len(bdata), 0), 'boot data entry'
+    assert disc.read(e8[0] + PSX_DEMO_SLOT_M8K, len(bdata)) == bdata, 'boot data'
+    tail = tail[:vo] + demo[m7len + vo:m7len + vo + 12] + tail[vo + 12:]
     assert demo[m7len:m7len + len(tail)] == tail, 'DEMO.BIN: M8t4 ticker code'
+    sat_pl, nxt = {}, tg[0] + sectors(tg[1])               # item 11: the Saturn banks as build_image places them
+    for m in sorted(saturn_music): sat_pl[m] = (nxt, len(saturn_music[m])); nxt += sectors(len(saturn_music[m]))
+    rw, _ = resident_writes(od, tg, sat_pl, ti['boot_screen'])   # resident code + tables + the words pointed at it
+    for a, b in rw: assert disc.exe_read(a, len(b)) == b, f'resident write at {a:#x}'
+    out['resident'] = [(hex(a), len(b)) for a, b in rw]
     assert disc.exe_words(M8K_INIT_CALL, 1) == od.exe_words(M8K_INIT_CALL, 1), 'stage-select init call (the game\'s stream of file 0x72)'
     assert disc.exe_words(M8K_RENDER_CALL, 1)[0] == 3 << 26 | (ti['tk_frame'] >> 2) & 0x3FFFFFF, 'stage-select render call (tk_frame)'
     out['m8_ticker'] = (e8[0], ti['tk_frame'], ti['tk_ovl_size'])
@@ -2703,7 +3476,7 @@ def check_build(orig_bin, new_bin, demo_tail=None, saturn_music=None):
         if v == 0: assert (l, z) == od.file_entry(0x17 + m)[:2], hex(m)
         else: satm[m] = (l, z)
     assert satm.pop(PSX_TENGU_MUSIC) == tg and set(satm) <= set(pairs)
-    for m, (l, z) in satm.items(): assert disc.read(l, z) == saturn_music[m], hex(m)
+    for m, (l, z) in satm.items(): assert disc.read(l, z) == saturn_music[m] and (l, z) == sat_pl[m], hex(m)
     want_bonus[so_:so_ + 12 * ne] = bonus[so_:so_ + 12 * ne]
     out['sat_music'] = satm
     assert demo == bytes(want_demo) and bonus == bytes(want_bonus), 'DEMO.BIN / bonus overlay'
@@ -2726,11 +3499,26 @@ def check_build(orig_bin, new_bin, demo_tail=None, saturn_music=None):
     ext, sz, _ = pac_locate(disc, M8W_PAC); oe, osz, _ = pac_locate(od, M8W_PAC)
     assert (ext, sz) == (oe, osz) and disc.read(ext, sz) == m8w_pbgm35(od.read(oe, osz)), 'PBGM35.PAC (whistle)'
     out['m8_whistle'] = (ext, sz)
+    ext, sz, _ = pac_locate(disc, WAP_PAC); oe, osz, _ = pac_locate(od, WAP_PAC); se, ssz, _ = pac_locate(od, WAP_SRC)
+    assert (ext, sz) == (oe, osz) and disc.read(ext, sz) == wap_pbgm3f(od.read(oe, osz), od.read(se, ssz)), 'PBGM3F.PAC (Wily Appear)'
+    out['wily_appear'] = (ext, sz)
     hx = M8H_PSX_LIST + 8 * M8H_PSX_HEAD                  # README item 5: the head icon's x = the Saturn's, the rest of the list as on the disc
     assert struct.unpack('<H', disc.exe_read(hx, 2))[0] == m8h_head_x() and disc.exe_read(M8H_PSX_LIST, 72)[2:] == od.exe_read(M8H_PSX_LIST, 72)[2:], 'HUD head icon'
     ow, nw = od.exe_words(M8H_PSX_DIGIT, 1)[0], disc.exe_words(M8H_PSX_DIGIT, 1)[0]
     assert nw == (ow & 0xFFFF0000) | m8h_digit_x(), 'HUD lives digit'
     out['m8_hud'] = (m8h_head_x(), m8h_digit_x())
+
+def check_build(orig_bin, new_bin, demo_tail=None, saturn_music=None):
+    """Independent check of a build: every sector that differs from the original (after the track-1 insertion) has a
+    valid MSF header for its position, Mode 2 Form 1 and valid EDC/ECC (inserted sectors included; track 1's moved last
+    sector unchanged apart from its header);
+    the stage overlays' music entries 0x46-0x49 point at files equal to freshly built PBGM46-49. demo_tail(disc,
+    want_len, demo) -> info: accepts code appended to DEMO.BIN (none in the release build). saturn_music: the converted
+    Saturn banks the build placed (None = sat_music_banks()). Returns a dict (raises AssertionError on a failure)."""
+    if saturn_music is None: saturn_music = sat_music_banks()
+    S, disc, ins, n, out, tg, vf = _check_build_sectors(new_bin, orig_bin)
+    od, = _check_build_layout(S, disc, ins, n, orig_bin, out)
+    _check_build_patches(demo_tail, disc, od, out, saturn_music, tg, vf)
     return out
 
 # ----------------------------------------------------------------- sound banks (audio survey)
@@ -2750,6 +3538,7 @@ def sat_bank_chunks(name):
 
 @functools.lru_cache(maxsize=None)
 def sat_sound_bank(name):
+    """Summarize a Saturn sound bank: bank number, sound ids, song list and sample byte count."""
     tab, ton = sat_bank_chunks(name)
     ids = {k: tab[8 * k:8 * k + 8] for k in range(len(tab) // 8) if any(tab[8 * k:8 * k + 8])}
     seq = None
@@ -2811,6 +3600,7 @@ def vag_encode(pcm):
     return bytes(out)
 
 def psx_pbgm(n):
+    """Return the chunks of the PSX music PAC with the given number as a {type: bytes} dict."""
     return {t: b for t, o, b in unpac(os.path.join(PSX_FILES, 'SOUND', f'PBGM{n:02X}.PAC'))}
 
 def sound_id_table(sat_name, size, tone_of):
@@ -2825,7 +3615,8 @@ def sound_id_table(sat_name, size, tone_of):
     return bytes(ids)
 
 def vab_split(hdr, body):
-    """VAB header + body -> (fields, programs[128] (16 bytes), tones[ps][16] (32 bytes), vag list)."""
+    """VAB header + body -> dict(head, progs, tones, vags): the header fields, the 128 programs (16 bytes each), 16 tones
+    per program (32 bytes each) and the VAG list."""
     magic, ver, vid, fsize, res, ps, ts, vs = struct.unpack('<4sIIIHHHH', hdr[:0x18])
     assert magic == b'pBAV' and ver in (6, 7)
     progs = [bytearray(hdr[0x20 + 16 * i:0x30 + 16 * i]) for i in range(128)]
@@ -2889,7 +3680,7 @@ def build_boss_intro_bank(sat_name, tpl_n=0x29, tpl_sat='BS08B.PAC'):
         k, hi, sa, nb, is8, smp = lay
         assert k == hi and is8
         ton = sat_layer_raw(sat_name, 0, k)
-        if ton[24] >> 5 == 0:                         # direct level 0: silent on the US Saturn (Japanese voice lines)
+        if ton[24] >> 5 == 0:                         # direct level 0: silent on the US Saturn (voice lines it never plays)
             info['muted'].append((k, len(smp))); continue
         B = ton[25]; fine = ton[26] - 256 if ton[26] > 127 else ton[26]   # CUT1 notes 2/3: fine 0x7E
         tone_of[k] = len(tone_of)
@@ -2918,9 +3709,54 @@ def build_boss_intro_bank(sat_name, tpl_n=0x29, tpl_sat='BS08B.PAC'):
     v['head'][0x14:0x16] = struct.pack('<H', struct.unpack('<H', v['head'][0x14:0x16])[0] - n_old + n_new)
     v['vags'] = vags
     hdr, body = vab_join(v)
-    pac = pac_build([(5, sound_id_table(sat_name, len(pc[5]), tone_of)), (4, hdr), (0x201, body), (1, pc[1])])
-    info.update(bank=bank, hdr=len(hdr), body=len(body), seq=len(pc[1]), size=len(pac), vags=len(vags))
+    # the jingle starts where the Saturn's does: Capcom's PSX jingle holds one more bar of rest before its first note
+    # (regular bosses wait before they appear; Wood Man / Cut Man appear as soon as the music is loaded)
+    A = sega_seq_decode(sat_bank_song(sat_name, 0))
+    first = min(e[0] for e in A['ev'] if e[1] == 'note')
+    assert struct.unpack('>H', pc[1][8:10])[0] == A['res'] and all(
+        int.from_bytes(pc[1][10:13], 'big') == u for _, u in A['tempos']), 'jingle resolution / tempo'
+    seq, old_first = sony_seq_lead(pc[1], first)
+    pac = pac_build([(5, sound_id_table(sat_name, len(pc[5]), tone_of)), (4, hdr), (0x201, body), (1, seq)])
+    info.update(bank=bank, hdr=len(hdr), body=len(body), seq=len(seq), size=len(pac), vags=len(vags), lead=(old_first, first))
     return pac, info
+
+def sony_seq_lead(seq, first):
+    """Sony SEQ with the rest before its first note-on shortened so that note sounds at tick `first`: the delta of the
+    first event at that note's tick (the step from the opening setup into the song) is cut by the difference, so every
+    later event keeps its distance to it. Returns (new SEQ, old first-note tick)."""
+    i, t, rs, ev, first_on = 15, 0, None, [], None
+    while i < len(seq):
+        j, dt = i, 0
+        while True:
+            b = seq[i]; i += 1; dt = dt << 7 | b & 0x7F
+            if not b & 0x80: break
+        t += dt; ev.append((t, j, i, dt))
+        if seq[i] & 0x80: rs = seq[i]; i += 1
+        if rs == 0xFF:
+            ty, ln = seq[i], seq[i + 1]; i += 2 + ln; rs = None
+            if ty == 0x2F: break
+            continue
+        if rs & 0xF0 == 0x90 and seq[i + 1] and first_on is None: first_on = t
+        i += 1 if rs & 0xF0 in (0xC0, 0xD0) else 2
+    t0, j0, j1, dt = next(e for e in ev if e[0] == first_on)
+    cut = first_on - first
+    assert 0 <= cut <= dt, (first_on, first, dt)
+    v = dt - cut; enc = [v & 0x7F]
+    while v >> 7: v >>= 7; enc.insert(0, v & 0x7F | 0x80)
+    return seq[:j0] + bytes(enc) + seq[j1:], first_on
+
+APPEAR_TUNE_BANK = 'BS01B.PAC'        # Stage Boss Appear: song 0 and its voices = WOOD1's / CUT1's (02d, Boss-intro banks)
+
+def build_appear_bank(sat_name, psx_pac):
+    """Music 0x46 / 0x48 with Saturn music: WOOD1 / CUT1 converted whole with Stage Boss Appear's tune (the same song
+    and music voices), program 16 and the sound-ID table taken from the PSX-music bank psx_pac (PBGM46 / PBGM48), so
+    Wood Man's / Cut Man's sounds are the same in both modes. Returns (pac bytes, info)."""
+    assert sat_bank_song(sat_name, 0) == sat_bank_song(APPEAR_TUNE_BANK, 0), sat_name
+    a, b = ton_voices_raw(sat_name)[1], ton_voices_raw(APPEAR_TUNE_BANK)[1]
+    assert len(a) == len(b) and all(a[v][0] == b[v][0] and [ton_layer(r)['lo'] for r in a[v][1]] == [ton_layer(r)['lo'] for r in b[v][1]]
+                                    for v in range(1, len(a))), sat_name
+    return build_music_bank(sat_name, tune=MUSIC_TUNE[APPEAR_TUNE_BANK], psx_sfx=True,
+                            sfx_pac={t: d for t, o, d in unpac_bytes(psx_pac)})
 
 def sat_layer_raw(name, voice, note):
     """Raw 0x20-byte TON layer of `voice` that covers `note`."""
@@ -2935,9 +3771,9 @@ def sat_layer_raw(name, voice, note):
 # Sega SEQ song (big-endian): u16 resolution, u16 tempo-event count, u16 data offset, u16 tempo loop offset (byte offset of
 # the tempo event the loop returns to), then tempo events (u32 steps, u32 microseconds per beat), then the event stream.
 # Every event ends with a step byte = the time SINCE THE PREVIOUS EVENT (it is added before the event takes effect):
-#   00-7F  note: ch = low nibble; key, velocity, gate, step. Bit 0x40 = gate + 0x100 (*0x20 = gate + 0x200, hypothesis*;
-#          bit 0x10 and the 0x88-0x8F gate/step extensions are not used by WOOD2 and not handled).
-#   Bn c v step (control), Cn p step (program = TON voice), Dn v step (pressure), En v step (pitch bend, 7-bit, 64 = centre)
+#   00-7F  note: ch = bits 0-4; key, velocity, gate, step. Bit 0x40 = gate + 0x100, bit 0x20 = step + 0x100; the
+#          one-byte prefixes 0x88-0x8F extend the next note's gate / step (sega_seq_decode).
+#   Bn c v step (control), Cn p step (program = TON voice), Dn v step (pressure), En v step (pitch bend, 7-bit, 64 = center)
 #   81 u16 off, u8 n   play n events at data offset `off` (a reference; not nested)
 #   82 step            no-op with a step (the songs put one at the loop point and one at the end)
 #   83                 end of track
@@ -3024,6 +3860,7 @@ def sega_seq_fold_channels(A):
     return move
 
 def _vlq(v):
+    """Encode an integer as a MIDI variable-length quantity."""
     out = [v & 0x7F]; v >>= 7
     while v: out.append(0x80 | (v & 0x7F)); v >>= 7
     return bytes(out[::-1])
@@ -3086,7 +3923,7 @@ def _cc7_mid(A, mode):
 
 def sega_to_sony_seq(s, prog_map=None, drop_cc=(0x20,), vel_map=None, cc7_map=None, key_map=None, tempo_scale=1.0,
                      lfo=None, lfo_level=None, res_scale=1, gate_frames=None, time_scale=1.0, pan_route=None, cc10_map=None, gate_add=0.0,
-                     keyoff_clamp=False, cc7_mid=None, chan_prog=None):
+                     keyoff_clamp=False, cc7_mid=None, chan_prog=None, keyoff_join=False, chan_db=None):
     """Convert one Sega SEQ song to a Sony SEQ (libsnd): same resolution, times and channels; notes become note-on /
     note-on velocity 0 after the gate (clipped at the loop end); program numbers through prog_map (default: same);
     pitch bend 7-bit -> MSB (chan_prog = {(channel, program): new program}: that channel's program changes written as
@@ -3108,7 +3945,16 @@ def sega_to_sony_seq(s, prog_map=None, drop_cc=(0x20,), vel_map=None, cc7_map=No
     only until the channel's next CC 7: any volume change re-pans the channel's sounding voices by the channel pan alone
     (ST00A voice 3's left-only layer came out in both speakers). A channel playing such a program gets the pan as CC 10
     (it survives CC 7); a layer with another pan plays on a free channel (the channel's events copied, its own program
-    and CC 10). Channels that play no notes are emptied first (their events reach no note). Returns (bytes, info)."""
+    and CC 10). Channels that play no notes are emptied first (their events reach no note).
+    keyoff_join: a key-off that the frame rounding of gate_frames puts before a note-on which the Saturn note still
+    reaches moves to that note-on's tick (the Saturn ends a note on the step the next notes start; libsnd keying off in
+    one frame and on in the next leaves a silent frame between them); in a looped song the loop end counts as such a
+    note-on when the loop's first key-ons follow the loop point within 2.5 frames, and the key-offs at the loop end then
+    move to those key-ons (libsnd plays the loop's first events a frame after the loop end's), except where the same
+    program and key sound across that tick on the first pass.
+    chan_db = {channel: dB}: every CC 7 of that channel written that much louder (through cc7_map: a part whose tones
+    already sit at the tone-volume ceiling reaches its level through the channel volume); the channel must carry its
+    own CC 7, take no LFO, not be pan-routed and stay under 127. Returns (bytes, info)."""
     A = sega_seq_decode(s); c7cut, c7mov = _cc7_mid(A, cc7_mid) if cc7_mid else (0, 0)   # cc7_mid: _cc7_mid
     sega_seq_fold_channels(A)
     routed = {}
@@ -3157,7 +4003,7 @@ def sega_to_sony_seq(s, prog_map=None, drop_cc=(0x20,), vel_map=None, cc7_map=No
             add(loop_t, 0, 0xFF, b'\x51\x03' + A['tempos'][li][1].to_bytes(3, 'big'))
         add(loop_t, 1, 0xB0, (99, 20)); add(loop_t, 2, 0xB0, (6, 127))
         add(end_t, 9, 0xB0, (99, 30))
-    nnotes = clipped = nclamp = 0; cprog = {}
+    nnotes = clipped = nclamp = njoin = nloopj = nchan = 0; cprog = {}
     lfo_ch = set()
     if lfo:
         step_at = []                                    # (first step, seconds per step) per tempo segment
@@ -3216,12 +4062,29 @@ def sega_to_sony_seq(s, prog_map=None, drop_cc=(0x20,), vel_map=None, cc7_map=No
             elif kind == 'note' and c:
                 k2 = key_map(kp.get(ch, 0), a) if key_map else a; seen.setdefault((ch, k2), []).append(t)
         nxt_on = {k2: sorted(v) for k2, v in seen.items()}
+    on_ticks, lj, lj_busy = [], None, set()               # keyoff_join: note-on ticks; the loop's first key-on tick
+    if keyoff_join:
+        fr0 = 1.0 / (gate_frames or 59.94) / (A['tempos'][0][1] / 1e6 / A['res'])
+        on_ticks = sorted({e[0] for e in A['ev'] if e[1] == 'note' and e[5]})
+        first = [x for x in on_ticks if x >= loop_t]
+        if looped and first and first[0] < end_t and first[0] - loop_t < 2.5 * fr0:
+            lj = first[0]; on_ticks = sorted(set(on_ticks) | {end_t})
+            kp = {}
+            for t, kind, ch, a, b, c in A['ev']:
+                if kind == 'prog': kp[ch] = a
+                elif kind == 'note' and c and t < lj and t + c > lj + fr0:     # ends more than a frame after it
+                    lj_busy.add((kp.get(ch, 0), key_map(kp.get(ch, 0), a) if key_map else a))
+    import bisect
     for t, kind, ch, a, b, c in A['ev']:
         if kind == 'note':
             off = t + c
             if gate_frames and c:
                 fr = 1.0 / gate_frames / (A['tempos'][0][1] / 1e6 / A['res'])          # one frame in steps
-                off = t + max(1, round(c / fr + gate_add)) * fr      # gate_add: frames (measured key-off timing)
+                ga = gate_add.get(ch, 0.0) if isinstance(gate_add, dict) else gate_add      # {channel: frames} or one value
+                off = t + max(1, round(c / fr + ga)) * fr      # gate_add: frames (measured key-off timing)
+            if keyoff_join and c and off < t + c:
+                i = bisect.bisect_right(on_ticks, off)
+                if i < len(on_ticks) and on_ticks[i] <= t + c: off = on_ticks[i]; njoin += 1
             if looped and off > end_t: off = end_t; clipped += 1
             if c == 0: continue
             if vel_map: b = vel_map(cprog.get(ch, 0), b)
@@ -3230,11 +4093,15 @@ def sega_to_sony_seq(s, prog_map=None, drop_cc=(0x20,), vel_map=None, cc7_map=No
                 import bisect                            # libsnd's key-off would end that new note
                 v = nxt_on.get((ch, a), []); i = bisect.bisect_right(v, t)
                 if i < len(v) and off > v[i]: off = v[i]; nclamp += 1
-            add(t, 6, 0x90 | ch, (a, b)); add(off, 4 if off > t else 7, 0x90 | ch, (a, 0)); nnotes += 1
+            if lj is not None and off == end_t and (cprog.get(ch, 0), a) not in lj_busy: off = lj; nloopj += 1
+            add(t, 6, 0x90 | ch, (a, b)); add(off, 4 if off != t else 7, 0x90 | ch, (a, 0)); nnotes += 1
         elif kind == 'cc':
             if a in drop_cc: continue
             if a == 7 and ch in lfo_ch: continue        # written with the LFO above
-            if a == 7 and c and lfo_level: b = lfo_level(b, c)   # cc7_mid ('hold', law): the held note's measured level
+            if a == 7 and chan_db and ch in chan_db:
+                assert ch not in lfo_ch and not c and cc7_map and ch not in routed, ('chan_db', ch)
+                b0 = b; b = cc7_map(b, chan_db[ch]); assert b < 127, ('chan_db reaches 127', ch, b0); nchan += 1
+            elif a == 7 and c and lfo_level: b = lfo_level(b, c)   # cc7_mid ('hold', law): the held note's measured level
             elif a == 7 and cc7_map: b = cc7_map(b)
             if a == 10 and cc10_map: b = cc10_map(cprog.get(ch, 0), b)   # song pan through the measured per-voice map
             add(t, 5, 0xB0 | ch, (a, b))
@@ -3256,9 +4123,10 @@ def sega_to_sony_seq(s, prog_map=None, drop_cc=(0x20,), vel_map=None, cc7_map=No
             if st != rs: body.append(st); rs = st
             body += data
     body += _vlq(max(0, round(end_t * res_scale * time_scale) - round(t * res_scale * time_scale))) + b'\xff\x2f\x00'
-    info = dict(res=A['res'], tempo=u0, loop_t=loop_t, end_t=end_t, marks=marks, notes=nnotes, clipped=clipped,
+    if chan_db: assert nchan, ('chan_db: no CC 7 on', sorted(chan_db))
+    info = dict(res=A['res'], tempo=u0, loop_t=loop_t, end_t=end_t, marks=marks, notes=nnotes, clipped=clipped, chan_db_cc7=nchan,
                 channels=sorted({e[2] for e in A['ev'] if e[1] == 'note'}), size=len(body), lfo_channels=sorted(lfo_ch),
-                pan_routed=routed, keyoff_clamped=nclamp, **({'cc7_cut': c7cut, 'cc7_moved': c7mov} if cc7_mid else {}))
+                pan_routed=routed, keyoff_clamped=nclamp, keyoff_joined=njoin, loop_joined=nloopj, **({'cc7_cut': c7cut, 'cc7_moved': c7mov} if cc7_mid else {}))
     return bytes(body), info
 
 # ----------------------------------------------------------------- Saturn TON -> PSX VAB
@@ -3333,6 +4201,7 @@ def spu_rate_db_per_sample(shift, step):
     return 20 * math.log10(max(1e-9, 1 - p)) if p < 1 else -200.0
 
 def _best(cands, want):
+    """Pick the candidate whose value is closest on a log scale to the wanted value (candidates are (key, value) pairs)."""
     import math
     if want == 0: return max(cands, key=lambda c: (c[1] == 0, -abs(c[1])))[0]
     return min(cands, key=lambda c: abs(math.log(max(1e-12, -c[1]) / -want)) if c[1] < 0 else 1e9)[0]
@@ -3414,6 +4283,7 @@ def resample_loop(pcm, lsa, lea, new_len, taps=24):
     return r[0].tolist(), r[1]
 
 def _resample_loop(pcm, lsa, lea, new_len, taps):
+    """Resample a looped PCM sample to a new loop length with a windowed-sinc filter, keeping the loop start and end aligned."""
     import numpy as np
     x = np.asarray(pcm[:lea], float); L = lea - lsa; q = new_len / L
     n_ls = int(np.ceil(lsa * q))
@@ -3513,16 +4383,28 @@ int vag_block(const int *x, int s1, int s2, int nf, i64 *err_out, int *res)
 """
 _vag_lib = None
 
+def vag_dll_name():
+    """File name of the Windows build of _VAG_C that the bundle ships next to this file (the name carries the source's
+    hash, so a DLL of another version of the search is never loaded)."""
+    return 'vag_%s.dll' % hashlib.md5(_VAG_C.encode()).hexdigest()[:10]
+
 def _vag_c():
-    """ctypes handle of the C block search, compiled once with the host compiler into ~/.cache/mm8tool (None if no
-    compiler: the Python version is used; both give the same bytes, `verify` checks it)."""
+    """ctypes handle of the C block search: on Windows the bundle's prebuilt DLL (vag_dll_name, next to this file),
+    otherwise compiled once with the host compiler into ~/.cache/mm8tool (None if neither: the Python version is used;
+    all give the same bytes, `verify` checks the compiled one, the Wine build the DLL)."""
     global _vag_lib
     if _vag_lib is None:
         _vag_lib = False
         try:
             import ctypes, subprocess, shutil
             cc = shutil.which('gcc') or shutil.which('cc')
-            if cc:
+            dll = os.path.join(os.path.dirname(os.path.abspath(__file__)), vag_dll_name())
+            if os.name == 'nt' and os.path.exists(dll):
+                lib = ctypes.CDLL(dll)
+                lib.vag_block.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                          ctypes.POINTER(ctypes.c_longlong), ctypes.POINTER(ctypes.c_int)]
+                _vag_lib = (lib, ctypes)
+            elif cc:
                 d = os.path.join(os.path.expanduser('~'), '.cache', 'mm8tool'); os.makedirs(d, exist_ok=True)
                 so = os.path.join(d, 'vag_%s.so' % hashlib.md5(_VAG_C.encode()).hexdigest()[:10])
                 if not os.path.exists(so):
@@ -3575,11 +4457,6 @@ def _vag_dec(vb, start, s1, s2, out):
                 out.append(v); s2 = s1; s1 = v
     return s1, s2
 
-def vag_decode(b):
-    """PSX SPU ADPCM -> list of 16-bit samples (16-byte blocks of 28 samples, from the first block, no loop)."""
-    out = []; _vag_dec(b, 0, 0, 0, out)
-    return out
-
 _LOOP_SNR_MEMO = {}
 
 def _loop_snr(vb, pcm, loop_start, passes=1):
@@ -3623,7 +4500,7 @@ def _vag_block_dual(x, ha, hb, filters=range(5)):
 
 def vag_encode_loop(pcm, loop_start, ret_err=False, dual=0):
     """Looping PSX ADPCM in Capcom's layout: zero block (flag 0), data blocks flagged 2, the loop-start block 6 (encoded
-    with filter 0 so the seam doesn't depend on predictor history), the last block 3 (= jump to the loop start).
+    with the predictor history of the loop's end, as on every repeat), the last block 3 (= jump to the loop start).
     len(pcm) and loop_start must be multiples of 28."""
     assert len(pcm) % 28 == 0 and loop_start % 28 == 0 and loop_start < len(pcm)
     nblk = len(pcm) // 28; lb = loop_start // 28
@@ -3666,7 +4543,7 @@ def vag_encode_loop(pcm, loop_start, ret_err=False, dual=0):
     return out
 
 def _center_shift(key_at_44k, grid=1):
-    """VAB centre note + fine shift (1/128 semitone, raises pitch) so that key `key_at_44k` (may be fractional) plays the
+    """VAB center note + fine shift (1/128 semitone, raises pitch) so that key `key_at_44k` (may be fractional) plays the
     sample at 44.1 kHz. libsnd's note -> pitch step uses (fine + shift) >> 3, i.e. 1/16-semitone steps, truncated: with
     grid=8 the shift is rounded to the nearest step libsnd plays (else a tone sounds up to 7/128 semitone flat)."""
     import math
@@ -3709,33 +4586,55 @@ SAT_TUNES = {
     # The shipped Saturn banks: WOOD2 and ST03A keep the v1 calibration (loop_repeats 1 and pan_route False rebuild
     # the v1 bank exactly); CUT2 uses the calibration v2 settings with the v1 sample storage and pan routing, which
     # bring the whole song and its parts closer to the Saturn.
-    'WOOD2.PAC': {'banks': ['WOOD2.PAC'], 'shipped': True, 'tune': {'pitch_grid': True, 'loop_dual': 1, 'cents': {3: 1.2}, 'up_wrap': True,
-                                                                    'decay_dbps': {3: -9.2, 4: -2.93, 5: -2.93, 6: -8.19, 7: -8.19},
+    'WOOD2.PAC': {'banks': ['WOOD2.PAC'], 'shipped': True, 'tune': {'keyoff_join': True,
+                                                                    'pitch_grid': True,
+                                                                    'loop_dual': 1,
+                                                                    'cents': {3: 1.2},
+                                                                    'up_wrap': True,
+                                                                    'decay_dbps': {3: -9.2,
+                                                                                   4: -2.93,
+                                                                                   5: -2.93,
+                                                                                   6: -8.19,
+                                                                                   7: -8.19},
                                                                     'gain_db': {0: -0.8,
                                                                                 1: -3.7,
                                                                                 2: -2.7,
                                                                                 3: 0.6,
                                                                                 4: -0.9,
                                                                                 5: -0.8,
-                                                                                6: 0.0,
+                                                                                6: -0.61,
                                                                                 7: -1.1,
                                                                                 (8, 45): -1.3,
-                                                                                (8, 51): -0.3,
-                                                                                (8, 67): 1.7,
+                                                                                (8, 51): -1.24,
+                                                                                (8, 67): 0.76,
                                                                                 (8, 75): 0.3,
-                                                                                (8, 77): 1.4,
+                                                                                (8, 77): 0.04,
                                                                                 (8, 78): 0.2},
                                                                     'gate_frames': 59.94,
-                                                                    'key_split': {1: [(0, 52, {'upsample': 8}), (53, 127, {})], 3: [(0, 77, {}), (78, 127, {'gain_db': -1.8})]},
-                                                                    'level_db': 3.59,
+                                                                    'key_split': {1: [(0, 52, {'upsample': 8}), (53, 127, {})],
+                                                                                  3: [(0, 77, {}),
+                                                                                      (78, 127, {'gain_db': -1.8})]},
+                                                                    'level_db': 3.21,
                                                                     'loop_repeats': 1,
                                                                     'pan_route': False,
                                                                     'seq_res_scale': 10,
-                                                                    'interp_comp': [1, 2, 3, 6, 7],      # the Saturn's treble after the SPU's interpolation (whole song)
+                                                                    'interp_comp': [1, 2, 3, 6, 7],
                                                                     'time_scale': 1.008,
-                                                                    'upsample': {0: 2, 1: 4, 2: 4, 3: 4, 4: 0.5, 5: 0.5, 6: 2, 7: 2, 8: 2}}},
-    'CUT2.PAC': {'banks': ['CUT2.PAC'], 'shipped': True, 'tune': {'interp_comp': True,                 # the Saturn's treble after the SPU's interpolation (whole song)
-                                                                  'up_wrap': True,                     # loops upsampled without a step at the seam
+                                                                    'upsample': {0: 2,
+                                                                                 1: 4,
+                                                                                 2: 4,
+                                                                                 3: 4,
+                                                                                 4: 0.5,
+                                                                                 5: 0.5,
+                                                                                 6: 2,
+                                                                                 7: 2,
+                                                                                 8: 2},
+                                                                    'adsr': {(3, 0): (234, 53027), (3, 78): (235, 53027)},
+                                                                    'release_rate': {1: 6, 2: 6, 8: 3},
+                                                                    'gate_add': {0: -0.3, 1: -0.3}}},
+    'CUT2.PAC': {'banks': ['CUT2.PAC'], 'shipped': True, 'tune': {'keyoff_join': True,
+                                                                  'interp_comp': True,
+                                                                  'up_wrap': True,
                                                                   'adsr': {(1, 55): (255, 57283),
                                                                            (2, 0): (230, 52899),
                                                                            (2, 74): (230, 52901),
@@ -3744,74 +4643,89 @@ SAT_TUNES = {
                                                                            (2, 97): (228, 52963),
                                                                            (3, 0): (230, 52899),
                                                                            (3, 67): (230, 52899),
-                                                                           (3, 72): (215, 52835),
+                                                                           (3, 72): (217, 52771),
                                                                            (3, 77): (215, 52835),
                                                                            (4, 0): (230, 52899),
                                                                            (4, 67): (230, 52873),
-                                                                           (4, 72): (215, 52835),
+                                                                           (4, 72): (217, 52771),
                                                                            (4, 77): (215, 52835),
-                                                                           (5, 0): (209, 24547),
+                                                                           (5, 0): (210, 52771),
                                                                            (5, 67): (209, 52899),
                                                                            (5, 74): (209, 52963),
                                                                            (5, 83): (208, 21091),
-                                                                           (6, 0): (208, 21091),
+                                                                           (6, 0): (210, 52771),
                                                                            (6, 67): (209, 52899),
                                                                            (6, 74): (209, 52963),
                                                                            (6, 83): (209, 52963),
-                                                                           (7, 0): (234, 53026),
+                                                                           (7, 0): (175, 52962),
                                                                            (7, 56): (235, 53027),
                                                                            (7, 63): (233, 53001),
                                                                            (7, 67): (252, 52936),
                                                                            (7, 73): (250, 52963),
-                                                                           (8, 0): (236, 53028),
+                                                                           (8, 0): (175, 52964),
                                                                            (8, 55): (232, 53000),
-                                                                           (8, 62): (234, 53027),
+                                                                           (8, 62): (175, 52963),
                                                                            (8, 67): (250, 52963),
                                                                            (8, 73): (249, 52963),
-                                                                           (9, 0): (178, 52515),
+                                                                           (9, 0): (187, 52259),
                                                                            (9, 68): (182, 52259),
                                                                            (9, 72): (141, 52259),
                                                                            (9, 78): (141, 52259),
                                                                            (9, 83): (157, 52259),
-                                                                           (10, 0): (178, 52515),
+                                                                           (10, 0): (187, 52259),
                                                                            (10, 68): (183, 52259),
                                                                            (10, 72): (157, 52259),
                                                                            (10, 78): (141, 52259),
-                                                                           (10, 83): (157, 52259)},
+                                                                           (10, 83): (157, 52259),
+                                                                           (7, 62): (175, 52963)},
                                                                   'cents': {},
                                                                   'pitch_grid': True,
                                                                   'loop_dual': 1,
-                                                                  'cc7_mid': {6: 'cut', 7: 'cut'},     # the Saturn driver silences notes held through a CC 7 change
+                                                                  'cc7_mid': {6: 'cut', 7: 'cut'},
                                                                   'decay_dbps': {},
                                                                   'gain_db': {0: -0.4,
                                                                               1: 0.86,
                                                                               2: -1.1,
-                                                                              3: 4.43,
+                                                                              3: 3.69,
                                                                               4: 1.4,
-                                                                              5: 0.51,
-                                                                              6: -0.46,
+                                                                              5: -1.49,
+                                                                              6: -1.15,
                                                                               7: 3.7,
-                                                                              8: 4.37,
+                                                                              8: 5.29,
                                                                               9: 2.12,
                                                                               10: 2.1,
                                                                               (11, 47): 0.25,
                                                                               (11, 51): 2.35,
-                                                                              (11, 77): 4.74,
+                                                                              (11, 77): 7.9,
                                                                               (11, 78): 6.38},
                                                                   'gate_frames': 59.94,
                                                                   'key_split': {1: [(0, 48, {}), (49, 127, {'upsample': 2})],
-                                                                                3: [(0, 71, {'decay_dbps': -11.6}), (72, 127, {'decay_dbps': -17.4})],
-                                                                                4: [(0, 71, {'decay_dbps': -14.8}), (72, 127, {'decay_dbps': -23.0})],
+                                                                                3: [(0, 71, {'decay_dbps': -11.6}),
+                                                                                    (72, 127, {'decay_dbps': -17.4})],
+                                                                                4: [(0, 71, {'decay_dbps': -14.8}),
+                                                                                    (72, 127, {'decay_dbps': -23.0})],
                                                                                 7: [(0, 61, {'upsample': 4}), (62, 127, {})],
-                                                                                8: [(0, 61, {'upsample': 4}), (62, 127, {})]},
-                                                                  'level_db': 3.63,
+                                                                                8: [(0, 61, {'upsample': 4}),
+                                                                                    (62, 127, {})]},
+                                                                  'level_db': 3.86,
                                                                   'loop_repeats': 1,
                                                                   'pan_route': True,
                                                                   'peg': {},
                                                                   'reverb': True,
                                                                   'seq_res_scale': 10,
                                                                   'time_scale': 1.002,
-                                                                  'upsample': {0: 2, 1: 4, 2: 4, 3: 0.5, 4: 0.5, 5: 2, 6: 2, 7: 2, 8: 2, 9: 4, 10: 4, 11: 4},
+                                                                  'upsample': {0: 2,
+                                                                               1: 4,
+                                                                               2: 4,
+                                                                               3: 0.5,
+                                                                               4: 0.5,
+                                                                               5: 2,
+                                                                               6: 2,
+                                                                               7: 2,
+                                                                               8: 2,
+                                                                               9: 4,
+                                                                               10: 4,
+                                                                               11: 4},
                                                                   'vel_db': {3: [(0, -90.0),
                                                                                  (40, -48.6),
                                                                                  (50, -41.2),
@@ -3867,10 +4781,24 @@ SAT_TUNES = {
                                                                                          (115, -0.37),
                                                                                          (120, 0.16),
                                                                                          (122, 0.06),
-                                                                                         (127, 0.0)]}}},
-    'ST03A.PAC': {'banks': ['ST03A.PAC'], 'shipped': True, 'tune': {'adsr': {(6, 0): (4587, 20296)},     # note envelope fitted to the Saturn's (one-part recordings)
-                                                                    'up_wrap': True,                    # loops upsampled without a step at the seam
-                                                                    'pitch_grid': True, 'loop_dual': 1, 'cents': {2: -1.3, 3: -2.1},
+                                                                                         (127, 0.0)]},
+                                                                  'gate_add': {12: 0.15}}},
+    'ST03A.PAC': {'banks': ['ST03A.PAC'], 'shipped': True, 'tune': {'keyoff_join': True,
+                                                                    'adsr': {(6, 0): (4601, 52484),
+                                                                             (16, 79): (192, 20899),
+                                                                             (8, 0): (219, 52771),
+                                                                             (9, 0): (4586, 52844),
+                                                                             (11, 70): (127, 53539),
+                                                                             (13, 0): (182, 52132),
+                                                                             (13, 77): (170, 52004),
+                                                                             (14, 0): (182, 52132),
+                                                                             (14, 77): (170, 52004),
+                                                                             (15, 0): (182, 52132),
+                                                                             (15, 77): (170, 52004)},
+                                                                    'up_wrap': True,
+                                                                    'pitch_grid': True,
+                                                                    'loop_dual': 1,
+                                                                    'cents': {2: -1.3, 3: -2.1},
                                                                     'decay_dbps': {2: -4.1,
                                                                                    3: -4.1,
                                                                                    4: -4.1,
@@ -3885,19 +4813,20 @@ SAT_TUNES = {
                                                                                    13: -97.0,
                                                                                    14: -97.0,
                                                                                    15: -97.0},
-                                                                    'gain_db': {1: 3.8,
-                                                                                2: 5.6,
-                                                                                3: -0.4,
+                                                                    'gain_db': {1: 3.18,
+                                                                                2: 6.48,
+                                                                                3: 1.45,
                                                                                 4: -0.4,
-                                                                                5: -6.0,
-                                                                                6: -5.1, (6, 0): -6.51,
+                                                                                5: -4.9,
+                                                                                6: -3.18,
+                                                                                (6, 0): -5.54,
                                                                                 7: 0.2,
-                                                                                8: -0.4,
-                                                                                9: 0.0,
-                                                                                10: 0.0,
-                                                                                11: 0.7,
+                                                                                8: 0.93,
+                                                                                9: 1.2,
+                                                                                10: 1.29,
+                                                                                11: -0.67,
                                                                                 12: 1.3,
-                                                                                13: -6.6,
+                                                                                13: -3.89,
                                                                                 14: -6.9,
                                                                                 15: -6.6,
                                                                                 (16, 45): -0.6,
@@ -3908,18 +4837,30 @@ SAT_TUNES = {
                                                                                 (16, 87): -0.7,
                                                                                 (16, 88): -0.4},
                                                                     'gate_frames': 59.94,
-                                                                    'key_split': {11: [(0, 69, {}), (70, 127, {'gain_db': 1.4})],
-                                                                                  13: [(0, 76, {'decay_rate': 47}), (77, 127, {'decay_rate': 46})],
-                                                                                  14: [(0, 76, {'decay_rate': 47}), (77, 127, {'decay_rate': 46})],
-                                                                                  15: [(0, 76, {'decay_rate': 47}), (77, 127, {'decay_rate': 46})]},
-                                                                    'level_db': 11.71,
+                                                                    'key_split': {11: [(0, 69, {}),
+                                                                                       (70, 127, {'gain_db': 1.4})],
+                                                                                  13: [(0, 76, {'decay_rate': 47}),
+                                                                                       (77, 127, {'decay_rate': 46})],
+                                                                                  14: [(0, 76, {'decay_rate': 47}),
+                                                                                       (77, 127, {'decay_rate': 46})],
+                                                                                  15: [(0, 76, {'decay_rate': 47}),
+                                                                                       (77, 127, {'decay_rate': 46})]},
+                                                                    'level_db': 9.1,
                                                                     'loop_repeats': 1,
                                                                     'pan_route': False,
-                                                                    'release_rate': {2: 7, 3: 7, 4: 7},
+                                                                    'release_rate': {2: 6, 3: 7, 4: 7, 1: 6, 6: 4},
                                                                     'reverb': False,
                                                                     'seq_res_scale': 10,
-                                                                    'interp_comp': True,             # the Saturn's treble after the SPU's interpolation (replaces the shelves)
-                                                                    'upsample': {1: 2, 2: 3, 3: 3, 4: 3, 5: 2, 6: 2, 11: 2, 12: 2, 16: 2},   # 2-4 at 3x: less ADPCM noise in their 27-cycle loop
+                                                                    'interp_comp': True,
+                                                                    'upsample': {1: 2,
+                                                                                 2: 3,
+                                                                                 3: 3,
+                                                                                 4: 3,
+                                                                                 5: 2,
+                                                                                 6: 2,
+                                                                                 11: 2,
+                                                                                 12: 2,
+                                                                                 16: 2},
                                                                     'vel_db': {'drum': [(0, -90.0),
                                                                                         (40, -48.6),
                                                                                         (50, -41.2),
@@ -3945,236 +4886,853 @@ SAT_TUNES = {
                                                                                            (110, -1.9),
                                                                                            (115, -0.6),
                                                                                            (120, 0.0),
-                                                                                           (127, 0.0)]}}},
+                                                                                           (127, 0.0)]},
+                                                                    'layer_gain_db': {(1, 1): 5.2},
+                                                                    'gate_add': {1: -0.5, 6: -0.15}}},
     # The other converted Saturn songs (README item 10; calibrated against the Saturn in Mednafen, then by part and
     # whole song on the offline renderer): banks with the same music, the calibration set key, rounds and score, the tune.
     'ST06A.PAC': {'set': '2584cbcbf454', 'banks': ['ST06A.PAC'], 'rounds': 9, 'score': 0.77, 'treble': True, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 6.56,
-                           'time_scale': 1.00333,
-                           'gain_db': {1: 0.23, 2: -0.39, 3: -3.98, 4: 0.24, 5: -0.14, 6: 1.7, 7: 1.32, 8: -4.81,
-                                       (9, 47): -2.3, (9, 77): 2.49, (9, 75): -2.69, (9, 67): -0.26, (3, 60): -3.61},
-                           'decay_dbps': {1: -2.31, 2: -8.08, 3: -32.38, 4: -16.19, 5: -16.09, 6: -8.2, 7: -8.19,
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': 6.98,
+                           'time_scale': 1.01096,
+                           'gain_db': {1: 0.23,
+                                       2: 0.11,
+                                       3: -4.99,
+                                       4: 0.89,
+                                       5: -0.14,
+                                       6: 1.7,
+                                       7: 1.32,
+                                       8: -4.81,
+                                       (9, 47): -2.3,
+                                       (9, 77): 1.55,
+                                       (9, 75): -2.69,
+                                       (9, 67): -0.26,
+                                       (3, 60): -4.11},
+                           'decay_dbps': {1: -2.31,
+                                          2: -8.08,
+                                          3: -32.38,
+                                          4: -16.19,
+                                          5: -16.09,
+                                          6: -8.2,
+                                          7: -8.19,
                                           8: -6.09},
                            'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2, 9: 2},
-                           'peg': {4: None, 5: None}, 'adsr': {(3, 60): (208, 52935)},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -46.34), (50, -39.11), (64, -23.08), (72, -16.88),
-                                                  (80, -11.35), (86, -7.04), (90, -3.83), (100, -5.67), (110, -1.72),
-                                                  (115, -0.42), (120, -0.06), (122, 0.04), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -46.77), (50, -39.54), (64, -23.33), (72, -17.53),
-                                               (80, -11.56), (86, -7.03), (90, -4.25), (100, -5.76), (110, -1.85),
-                                               (115, -0.39), (120, 0.0), (122, 0.0), (127, 0.0)]},
+                           'peg': {4: None, 5: None},
+                           'adsr': {(3, 60): (208, 52935),
+                                    (3, 0): (208, 20771),
+                                    (4, 0): (218, 52771),
+                                    (5, 0): (218, 52771),
+                                    (8, 0): (6650, 53091),
+                                    (9, 77): (144, 20008)},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -46.34),
+                                                  (50, -39.11),
+                                                  (64, -23.08),
+                                                  (72, -16.88),
+                                                  (80, -11.35),
+                                                  (86, -7.04),
+                                                  (90, -3.83),
+                                                  (100, -5.67),
+                                                  (110, -1.72),
+                                                  (115, -0.42),
+                                                  (120, -0.06),
+                                                  (122, 0.04),
+                                                  (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -46.77),
+                                               (50, -39.54),
+                                               (64, -23.33),
+                                               (72, -17.53),
+                                               (80, -11.56),
+                                               (86, -7.03),
+                                               (90, -4.25),
+                                               (100, -5.76),
+                                               (110, -1.85),
+                                               (115, -0.39),
+                                               (120, 0.0),
+                                               (122, 0.0),
+                                               (127, 0.0)]},
                            'key_split': {3: [(0, 59, {'layer_upsample': [[0, 8], [1, 4]]}),
                                              (60, 127, {'layer_upsample': [[0, 4], [1, 2]]})]},
-                           'loop_repeats': 1, 'loop_dual': 1, 'interp_comp': [1, 2, 3, 6, 7, 8, 9], 'up_wrap': True,
-                           'pan_route': True}},
+                           'loop_repeats': 1,
+                           'loop_dual': 1,
+                           'interp_comp': [1, 2, 3, 6, 7, 8, 9],
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'layer_gain_db': {(3, 1): 10.1},
+                           'release_rate': {1: 5, 3: 3, 4: 3, 5: 3, 7: 5, 9: 8},
+                           'gate_add': {0: -0.3, 2: -0.15, 3: -0.15, 4: -0.15, 8: -0.15}}},
     'ST05A.PAC': {'set': '64b588c6479c', 'banks': ['ST05A.PAC', 'ST05B.PAC'], 'rounds': 12, 'score': 0.81, 'treble': True, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': -3.33,
-                           'time_scale': 1.00399,
-                           'gain_db': {1: -1.28, 2: -1.7, 3: 1.17, 4: -0.24, 5: -0.01, 6: 1.12, 7: -1.84, 8: 1.34,
-                                       9: 0.05, (10, 47): -1.91, (10, 84): -1.71, (10, 51): -2.1, (10, 75): 5.36,
-                                       (10, 76): 4.27, (10, 24): 1.22, (5, 0): 1.03},
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': -1.6,
+                           'time_scale': 1.00733,
+                           'gain_db': {1: -1.28,
+                                       2: -1.7,
+                                       3: 1.17,
+                                       4: 1.84,
+                                       5: 2.01,
+                                       6: 0.28,
+                                       7: -1.84,
+                                       8: 1.34,
+                                       9: 2.23,
+                                       (10, 47): -1.91,
+                                       (10, 84): -1.71,
+                                       (10, 51): -2.1,
+                                       (10, 75): 5.36,
+                                       (10, 76): 4.27,
+                                       (10, 24): 1.22,
+                                       (5, 0): 2.05},
                            'decay_dbps': {3: -14.46, 8: -14.46, 2: -0.78, 4: -70.14, 5: -70.14, 7: -0.78, 9: -70.14},
-                           'upsample': {1: 2, 2: 2, 3: 2, 6: 2, 7: 2, 8: 2, 10: 2}, 'peg': {},
-                           'adsr': {(10, 75): (160, 52516), (10, 76): (112, 51172), (5, 0): (178, 52256)},
+                           'upsample': {1: 2, 2: 2, 3: 2, 6: 2, 7: 2, 8: 2, 10: 2},
+                           'peg': {},
+                           'adsr': {(10, 75): (160, 52516),
+                                    (10, 76): (112, 51172),
+                                    (5, 0): (176, 20640),
+                                    (4, 0): (176, 20643),
+                                    (8, 0): (3327, 52707),
+                                    (9, 0): (176, 20643)},
                            'decay_rate': {4: 46, 5: 46, 9: 46, 2: 72, 3: 56, 7: 72, 8: 56},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -25.73), (50, -18.12), (64, -7.96), (72, -1.81),
-                                                  (80, -0.15), (86, 0.01), (90, -1.81), (100, -1.57), (110, -0.38),
-                                                  (115, -0.02), (120, -0.05), (122, -0.07), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -25.68), (50, -18.53), (64, -7.94), (72, -1.78),
-                                               (80, -0.09), (86, -0.02), (90, -1.76), (100, -1.18), (110, -0.57),
-                                               (115, -0.04), (120, 0.0), (122, -0.0), (127, 0.0)]},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -25.73),
+                                                  (50, -18.12),
+                                                  (64, -7.96),
+                                                  (72, -1.81),
+                                                  (80, -0.15),
+                                                  (86, 0.01),
+                                                  (90, -1.81),
+                                                  (100, -1.57),
+                                                  (110, -0.38),
+                                                  (115, -0.02),
+                                                  (120, -0.05),
+                                                  (122, -0.07),
+                                                  (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -25.68),
+                                               (50, -18.53),
+                                               (64, -7.94),
+                                               (72, -1.78),
+                                               (80, -0.09),
+                                               (86, -0.02),
+                                               (90, -1.76),
+                                               (100, -1.18),
+                                               (110, -0.57),
+                                               (115, -0.04),
+                                               (120, 0.0),
+                                               (122, -0.0),
+                                               (127, 0.0)]},
                            'key_split': {2: [(0, 127, {'layer_upsample': [[0, 4]]})],
                                          7: [(0, 127, {'layer_upsample': [[0, 4]]})]},
-                           'loop_repeats': 1, 'pitch_grid': True, 'loop_dual': 1, 'up_wrap': True, 'pan_route': True}},
+                           'loop_repeats': 1,
+                           'pitch_grid': True,
+                           'loop_dual': 1,
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'cc10_map': {7: ([0, 0], [64, 64], [84, 100], [127, 127])}}},
     'ST02A.PAC': {'set': '85417314c4bb', 'banks': ['ST02A.PAC'], 'rounds': 14, 'score': 0.68, 'treble': True, 'version': 1,
-                  'tune': {'spu_low': True, 'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94,
-                           'level_db': 12.88, 'time_scale': 1.00199,
-                           'gain_db': {2: -7.4, 3: 2.5, 4: -1.14, 5: -2.09, 6: -1.83, 7: -0.15, 9: 2.24,
-                                       (1, 47): -0.86, (1, 62): 0.38, (1, 36): 2.69},
+                  'tune': {'keyoff_join': True,
+                           'cc10_pan': True,
+                           'spu_low': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': 15.33,
+                           'chan_gain_db': {2: 2.25},
+                           'time_scale': 1.00199,
+                           'gain_db': {2: -7.4,
+                                       3: 3.11,
+                                       4: -1.14,
+                                       5: -2.02,
+                                       6: -1.83,
+                                       7: -1.57,
+                                       9: 1.64,
+                                       (1, 47): -0.86,
+                                       (1, 62): 0.38,
+                                       (1, 36): 2.69},
                            'decay_dbps': {2: -3.16, 4: -46.76, 5: -31.5, 6: -41.6, 9: -1.01},
-                           'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 9: 2}, 'peg': {},
-                           'adsr': {(1, 47): (220, 19720)}, 'decay_rate': {4: 48, 2: 64, 5: 54, 6: 52, 9: 71},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -34.53), (50, -26.67), (64, -16.83), (72, -10.69),
-                                                  (80, -9.36), (86, -8.62), (90, -7.8), (100, -5.6), (110, -4.03),
-                                                  (115, -2.59), (120, -1.81), (122, -1.99), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -32.6), (50, -26.55), (64, -16.42), (72, -10.67),
-                                               (80, -9.38), (86, -8.71), (90, -8.04), (100, -5.67), (110, -3.98),
-                                               (115, -2.71), (120, -2.05), (122, -2.05), (127, 0.0)]},
+                           'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 9: 2},
+                           'peg': {},
+                           'adsr': {(1, 47): (255, 52419),
+                                    (2, 0): (4863, 53219),
+                                    (5, 0): (255, 52451),
+                                    (5, 60): (222, 52451),
+                                    (5, 72): (255, 52451),
+                                    (6, 0): (204, 52518),
+                                    (7, 0): (255, 52451),
+                                    (7, 60): (222, 52451),
+                                    (7, 72): (255, 52451),
+                                    (1, 36): (201, 52515)},
+                           'decay_rate': {4: 48, 2: 64, 5: 54, 6: 52, 9: 71},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -34.53),
+                                                  (50, -26.67),
+                                                  (64, -16.83),
+                                                  (72, -10.69),
+                                                  (80, -9.36),
+                                                  (86, -8.62),
+                                                  (90, -7.8),
+                                                  (100, -5.6),
+                                                  (110, -4.03),
+                                                  (115, -2.59),
+                                                  (120, -1.81),
+                                                  (122, -1.99),
+                                                  (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -32.6),
+                                               (50, -26.55),
+                                               (64, -16.42),
+                                               (72, -10.67),
+                                               (80, -9.38),
+                                               (86, -8.71),
+                                               (90, -8.04),
+                                               (100, -5.67),
+                                               (110, -3.98),
+                                               (115, -2.71),
+                                               (120, -2.05),
+                                               (122, -2.05),
+                                               (127, 0.0)]},
                            'key_split': {5: [(0, 59, {'layer_upsample': [[0, 16], [1, 4]]}),
                                              (60, 71, {'layer_upsample': [[0, 8], [1, 4]]}),
                                              (72, 127, {'layer_upsample': [[0, 4], [1, 3]]})],
                                          7: [(0, 59, {'layer_upsample': [[0, 16]]}),
                                              (60, 71, {'layer_upsample': [[0, 8]]}),
                                              (72, 127, {'layer_upsample': [[0, 4]]})]},
-                           'loop_repeats': 1, 'pitch_grid': True, 'loop_dual': 1, 'interp_comp': [2, 3, 4],
-                           'detune_exact': True, 'keyoff_clamp': True, 'up_wrap': True, 'chan_prog': [8],
-                           'pan_route': True}},
+                           'loop_repeats': 1,
+                           'pitch_grid': True,
+                           'loop_dual': 1,
+                           'interp_comp': [2, 3, 4],
+                           'detune_exact': True,
+                           'keyoff_clamp': True,
+                           'up_wrap': True,
+                           'chan_prog': [8],
+                           'pan_route': True,
+                           'layer_gain_db': {(5, 1): 8.2},
+                           'release_rate': {1: 3, 6: 6}}},
     'ST08A.PAC': {'set': 'e3b2276b1d7a', 'banks': ['ST08A.PAC'], 'rounds': 3, 'score': 0.57, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 10.38,
-                           'time_scale': 1.005,
-                           'gain_db': {1: -6.05, 2: -5.53, 3: -4.77, 4: 3.64, 5: -2.87, 6: 3.43, 7: 3.65, 8: 2.11,
-                                       9: 2.29, 10: -4.36, (11, 47): -7.75, (11, 67): -2.16, (11, 77): 3.6,
-                                       (2, 0): -4.62, (3, 0): -3.81},
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': 10.17,
+                           'time_scale': 1.00643,
+                           'gain_db': {1: -5.4,
+                                       2: -4.17,
+                                       3: -4.77,
+                                       4: 3.64,
+                                       5: -2.87,
+                                       6: 3.43,
+                                       7: 3.65,
+                                       8: 2.11,
+                                       9: 2.29,
+                                       10: -4.36,
+                                       (11, 47): -7.75,
+                                       (11, 67): -2.16,
+                                       (11, 77): 3.6,
+                                       (2, 0): -3.94,
+                                       (3, 0): -3.81},
                            'decay_dbps': {2: -27.0, 3: -27.0, 4: -27.0, 5: -27.0},
-                           'upsample': {1: 2, 2: 2, 3: 2, 10: 2, 11: 2}, 'peg': {},
-                           'adsr': {(11, 77): (4728, 51299), (2, 0): (208, 53000), (3, 0): (210, 52772)},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -33.76), (50, -27.09), (64, -17.84), (72, -12.27),
-                                                  (80, -6.9), (86, -2.77), (90, -0.0), (100, 0.16), (110, -1.16),
-                                                  (115, -0.37), (120, 0.04), (122, 0.07), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -34.95), (50, -27.79), (64, -18.62), (72, -12.96),
-                                               (80, -7.08), (86, -2.53), (90, 0.03), (100, -0.01), (110, -1.45),
-                                               (115, -0.61), (120, 0.0), (122, 0.0), (127, 0.0)]},
-                           'decay_rate': {2: 55, 3: 55, 4: 55, 5: 55}, 'loop_repeats': 1, 'pitch_grid': True,
-                           'loop_dual': 1, 'interp_comp': True, 'up_wrap': True, 'pan_route': True}},
+                           'upsample': {1: 2, 2: 2, 3: 2, 10: 2, 11: 2},
+                           'peg': {},
+                           'adsr': {(11, 77): (4728, 51299),
+                                    (2, 0): (208, 53000),
+                                    (3, 0): (210, 20646),
+                                    (1, 0): (221, 52774),
+                                    (4, 0): (8157, 52451),
+                                    (4, 103): (8191, 52323),
+                                    (4, 115): (8140, 52195),
+                                    (5, 0): (8157, 52451),
+                                    (5, 103): (8191, 52323),
+                                    (5, 115): (8140, 52195)},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -33.76),
+                                                  (50, -27.09),
+                                                  (64, -17.84),
+                                                  (72, -12.27),
+                                                  (80, -6.9),
+                                                  (86, -2.77),
+                                                  (90, -0.0),
+                                                  (100, 0.16),
+                                                  (110, -1.16),
+                                                  (115, -0.37),
+                                                  (120, 0.04),
+                                                  (122, 0.07),
+                                                  (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -34.95),
+                                               (50, -27.79),
+                                               (64, -18.62),
+                                               (72, -12.96),
+                                               (80, -7.08),
+                                               (86, -2.53),
+                                               (90, 0.03),
+                                               (100, -0.01),
+                                               (110, -1.45),
+                                               (115, -0.61),
+                                               (120, 0.0),
+                                               (122, 0.0),
+                                               (127, 0.0)]},
+                           'decay_rate': {2: 55, 3: 55, 4: 55, 5: 55},
+                           'loop_repeats': 1,
+                           'pitch_grid': True,
+                           'loop_dual': 1,
+                           'interp_comp': True,
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'release_rate': {1: 6, 3: 6},
+                           'gate_add': {1: -0.5, 3: -0.3}}},
     'CLR00.PAC': {'set': '3ac1febcb2c3', 'banks': ['CLR00.PAC', 'CLR01.PAC', 'CLR02.PAC', 'CLR03.PAC', 'CLR04.PAC', 'CLR05.PAC', 'CLR06.PAC', 'CLR07.PAC'], 'rounds': 2, 'score': 0.81, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 3.41,
-                           'time_scale': 1.00399,
-                           'gain_db': {1: -0.37, 2: -0.53, 3: -0.2, 4: 0.02, 5: -0.12, 6: 0.34, 7: 0.18, 8: 0.53,
-                                       9: -0.21, 10: 0.68, 11: 0.14, 12: -0.02, (13, 60): -0.04, (13, 61): -0.04,
-                                       (13, 62): 2.09, (13, 63): 0.24, (12, 0): 1.07},
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': -0.92,
+                           'time_scale': 1.006,
+                           'gain_db': {1: -0.37,
+                                       2: 0.46,
+                                       3: -0.2,
+                                       4: 0.02,
+                                       5: -0.12,
+                                       6: 0.34,
+                                       7: 0.18,
+                                       8: 0.53,
+                                       9: 1.29,
+                                       10: 0.68,
+                                       11: 0.81,
+                                       12: -0.02,
+                                       (13, 60): -0.04,
+                                       (13, 61): -0.04,
+                                       (13, 62): 1.1,
+                                       (13, 63): -0.75,
+                                       (12, 0): 1.07},
                            'decay_dbps': {},
                            'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2, 9: 2, 12: 2, 13: 2},
-                           'peg': {}, 'adsr': {(12, 0): (232, 53006)},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -45.7), (50, -38.45), (64, -22.37), (72, -16.68),
-                                                  (80, -11.17), (86, -6.99), (90, -3.85), (100, -5.66), (110, -1.87),
-                                                  (115, -0.44), (120, -0.01), (122, 0.0), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -45.74), (50, -38.61), (64, -22.43), (72, -16.67),
-                                               (80, -11.2), (86, -6.89), (90, -3.84), (100, -5.56), (110, -1.86),
-                                               (115, -0.52), (120, 0.0), (122, 0.0), (127, 0.0)]},
-                           'loop_repeats': 1, 'pitch_grid': True, 'loop_dual': 1, 'interp_comp': True,
-                           'up_wrap': True, 'pan_route': True}},
+                           'peg': {},
+                           'adsr': {(12, 0): (232, 53006),
+                                    (9, 0): (233, 53027),
+                                    (13, 62): (139, 51427),
+                                    (13, 63): (219, 52579)},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -45.7),
+                                                  (50, -38.45),
+                                                  (64, -22.37),
+                                                  (72, -16.68),
+                                                  (80, -11.17),
+                                                  (86, -6.99),
+                                                  (90, -3.85),
+                                                  (100, -5.66),
+                                                  (110, -1.87),
+                                                  (115, -0.44),
+                                                  (120, -0.01),
+                                                  (122, 0.0),
+                                                  (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -45.74),
+                                               (50, -38.61),
+                                               (64, -22.43),
+                                               (72, -16.67),
+                                               (80, -11.2),
+                                               (86, -6.89),
+                                               (90, -3.84),
+                                               (100, -5.56),
+                                               (110, -1.86),
+                                               (115, -0.52),
+                                               (120, 0.0),
+                                               (122, 0.0),
+                                               (127, 0.0)]},
+                           'loop_repeats': 1,
+                           'pitch_grid': True,
+                           'loop_dual': 1,
+                           'interp_comp': True,
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'release_rate': {1: 5, 2: 5, 3: 5, 6: 3, 10: 5, 11: 5, 13: 3},
+                           'gate_add': {1: -0.15, 2: -0.15, 3: -0.15, 6: -0.15, 14: -0.5}}},
     'ST01A.PAC': {'set': '9f8b2b2e40a4', 'banks': ['ST01A.PAC'], 'rounds': 3, 'score': 0.72, 'version': 1,
-                  'tune': {'spu_low': True, 'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94,
-                           'level_db': 4.08, 'time_scale': 1.00348,
-                           'gain_db': {1: -1.99, 2: -1.92, 3: 2.78, 4: 0.18, 5: -0.01, 6: -2.08, 7: 2.27, 8: 2.34,
-                                       9: 1.7, (10, 47): 1.53, (10, 51): 1.1, (10, 76): 2.87, (10, 84): -0.56,
-                                       (2, 0): -0.36},
+                  'tune': {'keyoff_join': True,
+                           'cc10_pan': True,
+                           'spu_low': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': 3.1,
+                           'time_scale': 1.00348,
+                           'gain_db': {1: -2.61,
+                                       2: -3.23,
+                                       3: 2.78,
+                                       4: 1.6,
+                                       5: 2.38,
+                                       6: -2.94,
+                                       7: 2.27,
+                                       8: 3.26,
+                                       9: 2.59,
+                                       (10, 47): 1.53,
+                                       (10, 51): 1.1,
+                                       (10, 76): 2.87,
+                                       (10, 84): -0.56,
+                                       (2, 0): -1.0},
                            'decay_dbps': {6: -12.6, 7: -9.05, 8: -9.05, 9: -9.05},
-                           'upsample': {1: 2, 2: 2, 3: 3, 4: 3, 5: 3, 6: 2, 7: 2, 8: 2, 9: 2, 10: 2}, 'peg': {},
-                           'adsr': {(2, 0): (233, 53032)},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -30.62), (50, -24.13), (64, -13.92), (72, -7.95),
-                                                  (80, -11.5), (86, -9.13), (90, -7.23), (100, -4.09), (110, -0.4),
-                                                  (115, 0.01), (120, -0.13), (122, -0.02), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -30.99), (50, -24.06), (64, -13.88), (72, -8.03),
-                                               (80, -11.17), (86, -8.75), (90, -7.42), (100, -3.82), (110, -0.49),
-                                               (115, -0.04), (120, 0.0), (122, 0.0), (127, 0.0)]},
-                           'decay_rate': {6: 57, 7: 59, 8: 59, 9: 59}, 'loop_repeats': 1, 'pitch_grid': True,
-                           'loop_dual': 1, 'cents': {8: -2.5, 9: -5.6}, 'interp_comp': True, 'up_wrap': True,
-                           'pan_route': True}},
+                           'upsample': {1: 2, 2: 2, 3: 3, 4: 3, 5: 3, 6: 2, 7: 2, 8: 2, 9: 2, 10: 2},
+                           'peg': {},
+                           'adsr': {(2, 0): (233, 53032), (3, 0): (3321, 53091), (6, 0): (234, 52835)},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -30.62),
+                                                  (50, -24.13),
+                                                  (64, -13.92),
+                                                  (72, -7.95),
+                                                  (80, -11.5),
+                                                  (86, -9.13),
+                                                  (90, -7.23),
+                                                  (100, -4.09),
+                                                  (110, -0.4),
+                                                  (115, 0.01),
+                                                  (120, -0.13),
+                                                  (122, -0.02),
+                                                  (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -30.99),
+                                               (50, -24.06),
+                                               (64, -13.88),
+                                               (72, -8.03),
+                                               (80, -11.17),
+                                               (86, -8.75),
+                                               (90, -7.42),
+                                               (100, -3.82),
+                                               (110, -0.49),
+                                               (115, -0.04),
+                                               (120, 0.0),
+                                               (122, 0.0),
+                                               (127, 0.0)]},
+                           'decay_rate': {6: 57, 7: 59, 8: 59, 9: 59},
+                           'loop_repeats': 1,
+                           'pitch_grid': True,
+                           'loop_dual': 1,
+                           'cents': {8: -2.5, 9: -5.6},
+                           'interp_comp': True,
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'release_rate': {6: 3, 7: 4},
+                           'gate_add': {7: -0.15}}},
     'ST04A.PAC': {'set': 'edde2a7bf0c0', 'banks': ['ST04A.PAC'], 'rounds': 4, 'score': 0.99, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 0.4,
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': -0.46,
                            'time_scale': 1.00199,
-                           'gain_db': {1: 1.35, 2: -0.35, 4: -0.59, 5: -0.39, 6: -0.4, 7: -0.44, 8: 0.69, 9: 0.05,
-                                       10: 0.82, 11: 0.55, (12, 60): -1.03, (12, 61): -0.93, (12, 62): 8.38,
-                                       (12, 63): 7.32, (12, 64): 1.09, (6, 0): 1.16, (7, 0): 0.89},
+                           'gain_db': {1: 1.35,
+                                       2: -0.35,
+                                       4: -0.59,
+                                       5: -0.39,
+                                       6: -0.4,
+                                       7: -0.44,
+                                       8: -0.31,
+                                       9: 0.05,
+                                       10: 0.82,
+                                       11: 1.27,
+                                       (12, 60): -1.03,
+                                       (12, 61): -0.93,
+                                       (12, 62): 7.28,
+                                       (12, 63): 6.22,
+                                       (12, 64): 0.02,
+                                       (6, 0): 1.16,
+                                       (7, 0): 0.89},
                            'decay_dbps': {2: -40.92, 4: -40.92, 5: -40.92, 8: -1.01, 9: -1.01, 10: -27.0, 11: -27.0},
                            'upsample': {1: 2, 2: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2, 9: 2, 10: 2, 11: 2, 12: 2},
                            'peg': {},
-                           'adsr': {(12, 62): (123, 51171), (12, 63): (176, 52515), (6, 0): (7400, 52992),
-                                    (7, 0): (7401, 52992)},
+                           'adsr': {(12, 62): (123, 51171),
+                                    (12, 63): (176, 52515),
+                                    (6, 0): (7400, 52992),
+                                    (7, 0): (7401, 52992),
+                                    (2, 0): (202, 52323),
+                                    (5, 0): (202, 52323),
+                                    (4, 0): (202, 52323),
+                                    (8, 0): (127, 53539),
+                                    (9, 0): (127, 53539),
+                                    (10, 0): (218, 52579),
+                                    (11, 0): (218, 52579)},
                            'decay_rate': {2: 49, 4: 49, 5: 49, 8: 71, 9: 71, 10: 55, 11: 55},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -38.77), (50, -27.98), (64, -16.58), (72, -10.8),
-                                                  (80, -5.37), (86, -0.75), (90, -6.37), (100, -5.24), (110, -2.95),
-                                                  (115, -2.14), (120, -1.4), (122, -0.72), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -38.95), (50, -28.42), (64, -16.92), (72, -11.11),
-                                               (80, -5.26), (86, -0.94), (90, -6.92), (100, -5.2), (110, -3.09),
-                                               (115, -2.5), (120, -1.87), (122, -0.93), (127, 0.0)]},
-                           'loop_repeats': 1, 'pitch_grid': True, 'loop_dual': 1,
-                           'interp_comp': [1, 2, 4, 5, 6, 7, 10, 11, 12], 'up_wrap': True, 'pan_route': True}},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -38.77),
+                                                  (50, -27.98),
+                                                  (64, -16.58),
+                                                  (72, -10.8),
+                                                  (80, -5.37),
+                                                  (86, -0.75),
+                                                  (90, -6.37),
+                                                  (100, -5.24),
+                                                  (110, -2.95),
+                                                  (115, -2.14),
+                                                  (120, -1.4),
+                                                  (122, -0.72),
+                                                  (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -38.95),
+                                               (50, -28.42),
+                                               (64, -16.92),
+                                               (72, -11.11),
+                                               (80, -5.26),
+                                               (86, -0.94),
+                                               (90, -6.92),
+                                               (100, -5.2),
+                                               (110, -3.09),
+                                               (115, -2.5),
+                                               (120, -1.87),
+                                               (122, -0.93),
+                                               (127, 0.0)]},
+                           'loop_repeats': 1,
+                           'pitch_grid': True,
+                           'loop_dual': 1,
+                           'interp_comp': [1, 2, 4, 5, 6, 7, 10, 11, 12],
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'gate_add': {12: -0.5}}},
     'ST07A.PAC': {'set': '388642f4b936', 'banks': ['ST07A.PAC'], 'rounds': 5, 'score': 0.86, 'treble': True, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 7.34,
-                           'time_scale': 1.01299,
-                           'gain_db': {1: 0.34, 2: 1.33, 3: 0.49, 4: 1.32, 5: 2.82, 6: 1.8, 7: -1.98, 8: 3.9, 9: 3.82,
-                                       10: 0.56, 11: -0.75, (12, 60): 4.21, (12, 65): 4.64, (12, 66): 6.51,
-                                       (12, 67): 11.21, (4, 0): 2.27},
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': 4.88,
+                           'time_scale': 1.01419,
+                           'gain_db': {1: 0.34,
+                                       2: 1.83,
+                                       3: 1.33,
+                                       4: 1.32,
+                                       5: 2.82,
+                                       6: 1.8,
+                                       7: -0.42,
+                                       8: 3.9,
+                                       9: 4.32,
+                                       10: -0.13,
+                                       11: 0.56,
+                                       (12, 60): 4.21,
+                                       (12, 65): 4.64,
+                                       (12, 66): 6.51,
+                                       (12, 67): 11.21,
+                                       (4, 0): 2.27},
                            'decay_dbps': {2: -27.0, 3: -27.0, 4: -27.0, 5: -2.43, 6: -2.04, 7: -27.0},
-                           'upsample': {1: 2, 2: 2, 3: 2, 4: 4, 5: 2, 6: 2, 7: 4, 8: 2, 9: 2, 12: 4}, 'peg': {},
-                           'adsr': {(4, 0): (217, 52553)},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -46.66), (50, -39.59), (64, -23.04), (72, -17.27),
-                                                  (80, -11.71), (86, -7.09), (90, -4.05), (100, -5.71), (110, -1.86),
-                                                  (115, -0.3), (120, 0.11), (122, -0.14), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -44.94), (50, -38.04), (64, -22.37), (72, -16.58),
-                                               (80, -11.11), (86, -6.82), (90, -3.83), (100, -5.46), (110, -1.85),
-                                               (115, -0.51), (120, 0.0), (122, -0.01), (127, 0.0)]},
+                           'upsample': {1: 2, 2: 2, 3: 2, 4: 4, 5: 2, 6: 2, 7: 4, 8: 2, 9: 2, 12: 4},
+                           'peg': {},
+                           'adsr': {(4, 0): (210, 52739),
+                                    (2, 0): (219, 52579),
+                                    (3, 0): (219, 52579),
+                                    (7, 0): (210, 52771),
+                                    (12, 66): (145, 51558),
+                                    (12, 67): (182, 52134)},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -46.66),
+                                                  (50, -39.59),
+                                                  (64, -23.04),
+                                                  (72, -17.27),
+                                                  (80, -11.71),
+                                                  (86, -7.09),
+                                                  (90, -4.05),
+                                                  (100, -5.71),
+                                                  (110, -1.86),
+                                                  (115, -0.3),
+                                                  (120, 0.11),
+                                                  (122, -0.14),
+                                                  (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -44.94),
+                                               (50, -38.04),
+                                               (64, -22.37),
+                                               (72, -16.58),
+                                               (80, -11.11),
+                                               (86, -6.82),
+                                               (90, -3.83),
+                                               (100, -5.46),
+                                               (110, -1.85),
+                                               (115, -0.51),
+                                               (120, 0.0),
+                                               (122, -0.01),
+                                               (127, 0.0)]},
                            'decay_rate': {2: 55, 3: 55, 4: 55, 5: 66, 6: 67, 7: 55},
                            'key_split': {1: [(0, 46, {'layer_upsample': [[0, 8]]}),
                                              (47, 127, {'layer_upsample': [[0, 4]]})]},
-                           'loop_repeats': 1, 'pitch_grid': True, 'loop_dual': 1, 'interp_comp': True,
-                           'up_wrap': True, 'pan_route': True}},
+                           'loop_repeats': 1,
+                           'pitch_grid': True,
+                           'loop_dual': 1,
+                           'interp_comp': True,
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'release_rate': {1: 5, 4: 3, 5: 5, 6: 5, 8: 5, 9: 5, 11: 5, 12: 6},
+                           'gate_add': {1: -0.3, 8: -0.5, 9: -0.5, 11: -0.3}}},
     'BS01C.PAC': {'set': 'f53ee3dba3e4', 'banks': ['BS01C.PAC', 'BS02C.PAC', 'BS03C.PAC', 'BS04C.PAC', 'BS05C.PAC', 'BS07C.PAC', 'BS08C.PAC', 'BS09C.PAC', 'BS10C.PAC', 'BS11C.PAC'], 'rounds': 9, 'score': 0.42, 'version': 1,
-                  'tune': {'keyoff_clamp': True, 'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94,
-                           'level_db': -1.99, 'time_scale': 1.0,
-                           'gain_db': {1: -0.11, 2: -0.17, 3: -0.27, 4: 1.6, 5: 0.11, (7, 45): -1.35, (7, 51): -1.35,
-                                       (7, 77): 1.13, (7, 81): -0.86, (7, 88): -0.95, (7, 87): -0.82, (7, 84): -0.9,
+                  'tune': {'keyoff_join': True,
+                           'keyoff_clamp': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': -3.85,
+                           'time_scale': 1.00694,
+                           'gain_db': {1: -0.11,
+                                       2: -0.17,
+                                       3: -0.27,
+                                       4: 1.6,
+                                       5: 0.63,
+                                       (7, 45): -1.35,
+                                       (7, 51): -1.35,
+                                       (7, 77): 1.13,
+                                       (7, 81): -0.86,
+                                       (7, 88): -0.95,
+                                       (7, 87): -0.82,
+                                       (7, 84): -0.9,
                                        (4, 0): 0.24},
                            'decay_dbps': {2: -9.05, 3: -9.05, 4: -31.5},
-                           'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 3, 7: 2}, 'peg': {},
-                           'adsr': {(7, 77): (139, 51427), (4, 0): (255, 20743)}, 'decay_rate': {2: 59, 3: 59, 4: 54},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -39.75), (50, -32.16), (64, -22.14), (72, -15.98),
-                                                  (80, -10.37), (86, -5.62), (90, -7.15), (100, -3.68), (110, 0.03),
-                                                  (115, -0.04), (120, 0.02), (122, -0.02), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -39.94), (50, -32.1), (64, -22.35), (72, -16.21),
-                                               (80, -10.59), (86, -5.71), (90, -7.06), (100, -3.75), (110, -0.02),
-                                               (115, -0.04), (120, 0.0), (122, 0.0), (127, 0.0)]},
-                           'loop_repeats': 1, 'pitch_grid': True, 'loop_dual': 1, 'interp_comp': True,
-                           'up_wrap': True, 'pan_route': True}},
+                           'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 3, 7: 2},
+                           'peg': {},
+                           'adsr': {(7, 77): (139, 51427), (4, 0): (111, 53444)},
+                           'decay_rate': {2: 59, 3: 59, 4: 54},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -39.75),
+                                                  (50, -32.16),
+                                                  (64, -22.14),
+                                                  (72, -15.98),
+                                                  (80, -10.37),
+                                                  (86, -5.62),
+                                                  (90, -7.15),
+                                                  (100, -3.68),
+                                                  (110, 0.03),
+                                                  (115, -0.04),
+                                                  (120, 0.02),
+                                                  (122, -0.02),
+                                                  (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -39.94),
+                                               (50, -32.1),
+                                               (64, -22.35),
+                                               (72, -16.21),
+                                               (80, -10.59),
+                                               (86, -5.71),
+                                               (90, -7.06),
+                                               (100, -3.75),
+                                               (110, -0.02),
+                                               (115, -0.04),
+                                               (120, 0.0),
+                                               (122, 0.0),
+                                               (127, 0.0)]},
+                           'loop_repeats': 1,
+                           'pitch_grid': True,
+                           'loop_dual': 1,
+                           'interp_comp': True,
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'release_rate': {4: 4, 5: 6}}},
     'BS00A.PAC': {'set': '8b3b303f0a5d', 'banks': ['BS00A.PAC', 'BS02A.PAC', 'BS04A.PAC', 'BS05A.PAC', 'BS06A.PAC'], 'rounds': 2, 'score': 1.0, 'version': 1,
-                  'tune': {'keyoff_clamp': True, 'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94,
-                           'level_db': 7.22, 'time_scale': 1.0,
-                           'gain_db': {1: -2.41, 2: 3.1, 3: 0.04, 4: -0.04, 5: 0.12, 6: 0.54, 7: -0.12, 8: -0.26,
-                                       (9, 47): -1.78, (9, 54): -2.14, (9, 76): 1.42, (9, 75): 1.1, (9, 88): -7.3,
-                                       (9, 87): -7.3, (9, 86): -7.29, (2, 0): 4.65},
+                  'tune': {'keyoff_join': True,
+                           'keyoff_clamp': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': 9.76,
+                           'time_scale': 1.00185,
+                           'gain_db': {1: -3.09,
+                                       2: -0.12,
+                                       3: 0.04,
+                                       4: -0.04,
+                                       5: 0.12,
+                                       6: 0.54,
+                                       7: -0.12,
+                                       8: 0.88,
+                                       (9, 47): -1.78,
+                                       (9, 54): -2.14,
+                                       (9, 76): 1.42,
+                                       (9, 75): 0.03,
+                                       (9, 88): -7.3,
+                                       (9, 87): -7.3,
+                                       (9, 86): -7.29,
+                                       (2, 0): 3.04},
                            'decay_dbps': {1: -2.23, 2: -23.72, 5: -49.5, 6: -49.49, 7: -4.43, 8: -4.37},
-                           'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2, 9: 2}, 'peg': {},
-                           'adsr': {(2, 0): (211, 52746)}, 'decay_rate': {5: 49, 6: 49},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -40.83), (50, -30.08), (64, -16.35), (72, -10.03),
-                                                  (80, -4.33), (86, 0.05), (90, -6.46), (100, -4.96), (110, -2.63),
-                                                  (115, -1.82), (120, -1.15), (122, -0.52), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -40.89), (50, -29.88), (64, -16.26), (72, -10.08),
-                                               (80, -4.21), (86, -0.01), (90, -6.49), (100, -5.04), (110, -2.54),
-                                               (115, -1.87), (120, -1.17), (122, -0.5), (127, 0.0)]},
-                           'loop_repeats': 1, 'pitch_grid': True, 'loop_dual': 1, 'cc7_mid': {7: 'cut', 8: 'cut'},
-                           'interp_comp': [1, 9], 'detune_exact': True, 'up_wrap': True, 'pan_route': True}},
+                           'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2, 9: 2},
+                           'peg': {},
+                           'adsr': {(2, 0): (211, 52746), (5, 0): (202, 52325), (6, 0): (202, 52325)},
+                           'decay_rate': {5: 49, 6: 49},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -40.83),
+                                                  (50, -30.08),
+                                                  (64, -16.35),
+                                                  (72, -10.03),
+                                                  (80, -4.33),
+                                                  (86, 0.05),
+                                                  (90, -6.46),
+                                                  (100, -4.96),
+                                                  (110, -2.63),
+                                                  (115, -1.82),
+                                                  (120, -1.15),
+                                                  (122, -0.52),
+                                                  (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -40.89),
+                                               (50, -29.88),
+                                               (64, -16.26),
+                                               (72, -10.08),
+                                               (80, -4.21),
+                                               (86, -0.01),
+                                               (90, -6.49),
+                                               (100, -5.04),
+                                               (110, -2.54),
+                                               (115, -1.87),
+                                               (120, -1.17),
+                                               (122, -0.5),
+                                               (127, 0.0)]},
+                           'loop_repeats': 1,
+                           'pitch_grid': True,
+                           'loop_dual': 1,
+                           'cc7_mid': {7: 'cut', 8: 'cut'},
+                           'interp_comp': [1, 9],
+                           'detune_exact': True,
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'cc10_map': {3: ([0, 0], [54, 45], [64, 64], [74, 83], [127, 127]),
+                                        4: ([0, 0], [54, 45], [64, 64], [74, 83], [127, 127]),
+                                        5: ([0, 0], [54, 45], [64, 64], [74, 83], [127, 127]),
+                                        6: ([0, 0], [54, 45], [64, 64], [74, 83], [127, 127])},
+                           'release_rate': {1: 4, 5: 5, 6: 5},
+                           'gate_add': {0: -0.3, 1: -0.3, 5: -0.15, 6: -0.15, 10: -0.5}}},
     'BS01B.PAC': {'set': 'b62f8b3b494a', 'banks': ['BS01B.PAC', 'BS02B.PAC', 'BS03B.PAC', 'BS04B.PAC', 'BS05B.PAC', 'BS06B.PAC', 'BS07B.PAC', 'BS08B.PAC', 'BS09B.PAC', 'BS10B.PAC', 'BS11B.PAC', 'DUO00.PAC', 'FORTE1.PAC'], 'rounds': 3, 'score': 0.82, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 0.91,
-                           'time_scale': 1.01197, 'gain_db': {1: 0.01, 2: -0.01, (3, 76): 3.54, (3, 77): 3.58},
-                           'decay_dbps': {}, 'upsample': {1: 2, 2: 2, 3: 2}, 'peg': {}, 'adsr': {},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -48.9), (50, -41.03), (64, -24.22), (72, -17.91),
-                                                  (80, -12.12), (86, -7.07), (90, -6.47), (100, -5.89), (110, -1.85),
-                                                  (115, -0.46), (120, 0.01), (122, 0.13), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -46.13), (50, -38.81), (64, -22.29), (72, -16.89),
-                                               (80, -11.02), (86, -7.26), (90, -3.91), (100, -5.54), (110, -1.99),
-                                               (115, -0.44), (120, 0.0), (122, 0.0), (127, 0.0)]},
-                           'loop_repeats': 1, 'loop_dual': 1, 'interp_comp': [1, 2, 3], 'up_wrap': True,
-                           'pan_route': True}},
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': -1.46,
+                           'time_scale': 1.01197,
+                           'gain_db': {1: 0.01, 2: 1.11, (3, 76): 3.54, (3, 77): 3.58},
+                           'decay_dbps': {},
+                           'upsample': {1: 2, 2: 2, 3: 2},
+                           'peg': {},
+                           'adsr': {},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -48.9),
+                                                  (50, -41.03),
+                                                  (64, -24.22),
+                                                  (72, -17.91),
+                                                  (80, -12.12),
+                                                  (86, -7.07),
+                                                  (90, -6.47),
+                                                  (100, -5.89),
+                                                  (110, -1.85),
+                                                  (115, -0.46),
+                                                  (120, 0.01),
+                                                  (122, 0.13),
+                                                  (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -46.13),
+                                               (50, -38.81),
+                                               (64, -22.29),
+                                               (72, -16.89),
+                                               (80, -11.02),
+                                               (86, -7.26),
+                                               (90, -3.91),
+                                               (100, -5.54),
+                                               (110, -1.99),
+                                               (115, -0.44),
+                                               (120, 0.0),
+                                               (122, 0.0),
+                                               (127, 0.0)]},
+                           'loop_repeats': 1,
+                           'loop_dual': 1,
+                           'interp_comp': [1, 2, 3],
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'release_rate': {3: 5}}},
     'ST00A.PAC': {'set': '3a0fbf238deb', 'banks': ['ST00A.PAC', 'STCHU.PAC'], 'rounds': 2, 'score': 0.94, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 7.4,
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': 4.9,
                            'time_scale': 0.99452,
-                           'gain_db': {1: -3.87, 2: -3.89, 3: 0.06, 4: 5.11, 5: -0.06, 6: 4.55, 7: -4.05, 8: -4.09,
-                                       9: 5.44, 10: 4.71, (11, 47): -0.64, (11, 51): -0.64, (11, 60): -0.05,
+                           'gain_db': {1: -3.87,
+                                       2: -3.89,
+                                       3: 1.06,
+                                       4: 5.11,
+                                       5: -0.06,
+                                       6: 4.55,
+                                       7: -4.05,
+                                       8: -4.09,
+                                       9: 5.44,
+                                       10: 4.71,
+                                       (11, 47): -0.64,
+                                       (11, 51): -0.64,
+                                       (11, 60): -0.05,
                                        (11, 61): 0.18},
                            'decay_dbps': {4: -0.8, 6: -0.98},
-                           'upsample': {3: 2, 4: 2, 5: 2, 6: 2, 9: 3, 10: 3, 11: 2}, 'peg': {},
-                           'adsr': {(11, 60): (128, 51491), (11, 61): (4248, 51747)},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -31.5), (50, -24.18), (64, -14.56), (72, -8.4),
-                                                  (80, -11.72), (86, -9.26), (90, -7.64), (100, -4.07), (110, -0.39),
-                                                  (115, 0.02), (120, 0.03), (122, 0.02), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -32.83), (50, -25.25), (64, -14.83), (72, -8.66),
-                                               (80, -12.13), (86, -9.39), (90, -8.03), (100, -4.35), (110, -0.59),
-                                               (115, -0.04), (120, 0.0), (122, -0.0), (127, 0.0)]},
-                           'loop_repeats': 1, 'layer_gain_db': {(5, 1): 5.5}, 'pitch_grid': True, 'loop_dual': 1,
-                           'up_wrap': True, 'pan_route': True}},
+                           'upsample': {3: 2, 4: 2, 5: 2, 6: 2, 9: 3, 10: 3, 11: 2},
+                           'peg': {},
+                           'adsr': {(11, 60): (128, 51491), (11, 61): (4248, 51747), (3, 0): (253, 52963)},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -31.5),
+                                                  (50, -24.18),
+                                                  (64, -14.56),
+                                                  (72, -8.4),
+                                                  (80, -11.72),
+                                                  (86, -9.26),
+                                                  (90, -7.64),
+                                                  (100, -4.07),
+                                                  (110, -0.39),
+                                                  (115, 0.02),
+                                                  (120, 0.03),
+                                                  (122, 0.02),
+                                                  (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -32.83),
+                                               (50, -25.25),
+                                               (64, -14.83),
+                                               (72, -8.66),
+                                               (80, -12.13),
+                                               (86, -9.39),
+                                               (90, -8.03),
+                                               (100, -4.35),
+                                               (110, -0.59),
+                                               (115, -0.04),
+                                               (120, 0.0),
+                                               (122, -0.0),
+                                               (127, 0.0)]},
+                           'loop_repeats': 1,
+                           'layer_gain_db': {(5, 1): 5.5},
+                           'pitch_grid': True,
+                           'loop_dual': 1,
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'release_rate': {3: 3},
+                           'gate_add': {3: 0.15, 11: -0.5}}},
     'ST00B.PAC': {'set': '9aa04c4f750a', 'banks': ['ST00B.PAC'], 'rounds': 2, 'score': 0.32, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 6.0,
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': 2.73,
                            'time_scale': 1.01147,
-                           'gain_db': {1: -0.19, 2: 5.32, 3: 5.26, 4: 0.0, 5: -0.23, (6, 12): 5.98, (6, 60): 5.84,
-                                       (6, 61): 5.92, (6, 62): 6.63, (6, 63): 6.7, (6, 64): 6.28},
+                           'gain_db': {1: -0.19,
+                                       2: 5.91,
+                                       3: 7.11,
+                                       4: 0.0,
+                                       5: -0.23,
+                                       (6, 12): 5.98,
+                                       (6, 60): 4.87,
+                                       (6, 61): 5.16,
+                                       (6, 62): 5.78,
+                                       (6, 63): 6.7,
+                                       (6, 64): 6.28},
                            'decay_dbps': {1: -0.6, 2: -8.19, 3: -8.19, 4: -0.57, 5: -0.5},
-                           'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2}, 'peg': {}, 'adsr': {}, 'loop_repeats': 1,
-                           'pitch_grid': True, 'loop_dual': 1, 'interp_comp': [1, 2, 4, 5, 6], 'up_wrap': True,
-                           'pan_route': True}},
+                           'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2},
+                           'peg': {},
+                           'adsr': {(6, 60): (208, 20902), (6, 61): (208, 20902)},
+                           'loop_repeats': 1,
+                           'pitch_grid': True,
+                           'loop_dual': 1,
+                           'interp_comp': [1, 2, 4, 5, 6],
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'release_rate': {6: 6},
+                           'gate_add': {6: -0.15}}},
     'ST00C.PAC': {'set': '85958f37caed', 'banks': ['ST00C.PAC'], 'rounds': 6, 'score': 1.65, 'treble': True, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 3.28,
+                  'tune': {'keyoff_join': True, 'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 0.51,
                            'time_scale': 1.0,
                            'gain_db': {1: 3.44, 2: 2.71, 3: 2.79, 4: 2.7, 5: 2.54, 6: -2.36, 8: 0.1, 9: 0.11,
                                        10: 3.66, (7, 60): 0.1, (7, 61): 1.16, (7, 62): 2.36},
@@ -4186,212 +5744,726 @@ SAT_TUNES = {
                            'shelf_db': {(7, 60): (7000, 6.0), (7, 61): (8000, 8.0), (7, 62): (8000, 10.0)},
                            'loop_dual': 1, 'interp_comp': True, 'up_wrap': True, 'pan_route': True}},
     'TITLE_.PAC': {'set': 'd03ffb17202c', 'banks': ['TITLE_.PAC'], 'rounds': 3, 'score': 0.3, 'treble': True, 'version': 1,
-                   'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': -1.55,
-                            'time_scale': 1.00597,
-                            'gain_db': {1: -0.38, 2: 0.23, 3: -0.1, 4: 1.2, 5: 1.21, 6: -0.22, 7: -1.07, 8: -0.17,
-                                        11: -0.03, 12: -0.14, 13: 0.0, (14, 60): 1.21, (14, 65): 0.52, (14, 66): 2.54},
+                   'tune': {'keyoff_join': True,
+                            'reverb': False,
+                            'seq_res_scale': 10,
+                            'gate_frames': 59.94,
+                            'level_db': -3.34,
+                            'time_scale': 1.00786,
+                            'gain_db': {1: -0.38,
+                                        2: 0.23,
+                                        3: -0.1,
+                                        4: 0.44,
+                                        5: 0.7,
+                                        6: -0.22,
+                                        7: -0.34,
+                                        8: -0.17,
+                                        11: -0.03,
+                                        12: 0.41,
+                                        13: 0.0,
+                                        (14, 60): 1.21,
+                                        (14, 65): 0.52,
+                                        (14, 66): 1.34},
                             'decay_dbps': {2: -12.6, 3: -12.6, 6: -3.16, 7: -2.78, 8: -2.78},
                             'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2, 11: 2, 12: 2, 13: 2, 14: 2},
-                            'peg': {}, 'adsr': {},
-                            'vel_db': {'melodic': [(0, -90.0), (40, -46.06), (50, -38.44), (64, -21.64), (72, -15.37),
-                                                   (80, -9.43), (86, -5.12), (90, -1.82), (100, -3.47), (110, -0.03),
-                                                   (115, 0.03), (120, -0.11), (122, -0.06), (127, 0.0)],
-                                       'drum': [(0, -90.0), (40, -46.28), (50, -38.8), (64, -21.88), (72, -15.91),
-                                                (80, -10.02), (86, -5.8), (90, -2.31), (100, -3.92), (110, -0.45),
-                                                (115, -0.04), (120, 0.0), (122, 0.0), (127, 0.0)]},
+                            'peg': {},
+                            'adsr': {(2, 0): (226, 20835),
+                                     (3, 0): (226, 20835),
+                                     (7, 0): (5375, 53283),
+                                     (8, 0): (5375, 53283)},
+                            'vel_db': {'melodic': [(0, -90.0),
+                                                   (40, -46.06),
+                                                   (50, -38.44),
+                                                   (64, -21.64),
+                                                   (72, -15.37),
+                                                   (80, -9.43),
+                                                   (86, -5.12),
+                                                   (90, -1.82),
+                                                   (100, -3.47),
+                                                   (110, -0.03),
+                                                   (115, 0.03),
+                                                   (120, -0.11),
+                                                   (122, -0.06),
+                                                   (127, 0.0)],
+                                       'drum': [(0, -90.0),
+                                                (40, -46.28),
+                                                (50, -38.8),
+                                                (64, -21.88),
+                                                (72, -15.91),
+                                                (80, -10.02),
+                                                (86, -5.8),
+                                                (90, -2.31),
+                                                (100, -3.92),
+                                                (110, -0.45),
+                                                (115, -0.04),
+                                                (120, 0.0),
+                                                (122, 0.0),
+                                                (127, 0.0)]},
                             'decay_rate': {2: 57, 3: 57, 6: 64, 7: 65, 8: 65},
                             'key_split': {1: [(0, 47, {'layer_upsample': [[0, 8]]}),
                                               (48, 127, {'layer_upsample': [[0, 4]]})]},
-                            'loop_repeats': 1, 'pitch_grid': True, 'loop_dual': 1, 'cc7_mid': {2: 'cut', 3: 'cut'},
-                            'interp_comp': [1, 2, 3, 6, 7, 8, 11, 12, 13, 14], 'up_wrap': True, 'pan_route': True}},
+                            'loop_repeats': 1,
+                            'pitch_grid': True,
+                            'loop_dual': 1,
+                            'cc7_mid': {2: 'cut', 3: 'cut'},
+                            'interp_comp': [1, 2, 3, 6, 7, 8, 11, 12, 13, 14],
+                            'up_wrap': True,
+                            'pan_route': True,
+                            'release_rate': {1: 5, 6: 3},
+                            'gate_add': {1: -0.15, 6: -0.3}}},
     'STSEL.PAC': {'set': '1bbff3842f1a', 'banks': ['STSEL.PAC'], 'rounds': 2, 'score': 0.44, 'treble': True, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': -1.35,
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': -2.0,
                            'time_scale': 0.997,
-                           'gain_db': {1: 0.53, 2: 0.47, 3: -0.15, 4: 2.08, 5: 2.12, 6: 0.08, (7, 47): -0.14,
-                                       (7, 60): -0.23, (7, 62): 0.74},
-                           'decay_dbps': {1: -1.02, 2: -0.99, 3: -11.31}, 'upsample': {3: 2, 6: 2, 7: 2}, 'peg': {},
+                           'gain_db': {1: 0.53,
+                                       2: 0.47,
+                                       3: 0.57,
+                                       4: 2.08,
+                                       5: 2.12,
+                                       6: 0.08,
+                                       (7, 47): -0.14,
+                                       (7, 60): -0.23,
+                                       (7, 62): 0.74},
+                           'decay_dbps': {1: -1.02, 2: -0.99, 3: -11.31},
+                           'upsample': {3: 2, 6: 2, 7: 2},
+                           'peg': {},
                            'adsr': {},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -34.19), (50, -26.95), (64, -16.81), (72, -11.05),
-                                                  (80, -5.57), (86, -1.33), (90, 0.04), (100, 0.0), (110, -1.23),
-                                                  (115, -0.5), (120, -0.46), (122, -0.0), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -34.38), (50, -27.23), (64, -16.97), (72, -11.17),
-                                               (80, -5.68), (86, -1.45), (90, 0.03), (100, -0.02), (110, -1.45),
-                                               (115, -0.49), (120, -0.45), (122, 0.0), (127, 0.0)]},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -34.19),
+                                                  (50, -26.95),
+                                                  (64, -16.81),
+                                                  (72, -11.05),
+                                                  (80, -5.57),
+                                                  (86, -1.33),
+                                                  (90, 0.04),
+                                                  (100, 0.0),
+                                                  (110, -1.23),
+                                                  (115, -0.5),
+                                                  (120, -0.46),
+                                                  (122, -0.0),
+                                                  (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -34.38),
+                                               (50, -27.23),
+                                               (64, -16.97),
+                                               (72, -11.17),
+                                               (80, -5.68),
+                                               (86, -1.45),
+                                               (90, 0.03),
+                                               (100, -0.02),
+                                               (110, -1.45),
+                                               (115, -0.49),
+                                               (120, -0.45),
+                                               (122, 0.0),
+                                               (127, 0.0)]},
                            'key_split': {3: [(0, 54, {'layer_upsample': [[0, 4], [1, 4]]}),
                                              (55, 127, {'layer_upsample': [[0, 2], [1, 2]]})]},
-                           'loop_repeats': 1, 'loop_dual': 1, 'interp_comp': [1, 2, 4, 5, 6, 7], 'pitch_grid': True,
-                           'detune_exact': True, 'up_wrap': True, 'pan_route': True}},
+                           'loop_repeats': 1,
+                           'loop_dual': 1,
+                           'interp_comp': [1, 2, 4, 5, 6, 7],
+                           'pitch_grid': True,
+                           'detune_exact': True,
+                           'up_wrap': True,
+                           'pan_route': True}},
     'LABO_.PAC': {'set': '4cd9cba7d963', 'banks': ['LABO_.PAC'], 'rounds': 6, 'score': 0.99, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 1.0,
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': 0.77,
                            'time_scale': 0.9985,
-                           'gain_db': {1: 0.21, 2: 0.24, 3: 0.09, 4: -0.93, 5: -1.12, (6, 47): 0.22, (6, 51): 0.45,
-                                       (6, 74): 12.78},
-                           'decay_dbps': {4: -35.07}, 'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2}, 'peg': {},
-                           'adsr': {(6, 74): (134, 51491)}, 'decay_rate': {4: 50},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -47.12), (50, -40.49), (64, -23.22), (72, -17.4),
-                                                  (80, -11.63), (86, -7.18), (90, -4.19), (100, -5.76), (110, -2.15),
-                                                  (115, -0.53), (120, -0.17), (122, 0.05), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -45.98), (50, -39.35), (64, -23.46), (72, -17.4),
-                                               (80, -11.54), (86, -7.22), (90, -4.36), (100, -5.74), (110, -2.1),
-                                               (115, -0.38), (120, 0.0), (122, 0.0), (127, 0.0)]},
-                           'loop_repeats': 1, 'pitch_grid': True, 'loop_dual': 1, 'interp_comp': [1, 2, 3, 4, 5, 6],
-                           'up_wrap': True, 'pan_route': True}},
+                           'gain_db': {1: 0.21,
+                                       2: 0.24,
+                                       3: 0.09,
+                                       4: -0.27,
+                                       5: 0.03,
+                                       (6, 47): -0.43,
+                                       (6, 51): -0.2,
+                                       (6, 74): 12.13,
+                                       6: -0.65},
+                           'decay_dbps': {4: -35.07},
+                           'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2},
+                           'peg': {},
+                           'adsr': {(6, 74): (133, 51497),
+                                    (2, 0): (9980, 52963),
+                                    (4, 0): (202, 52323),
+                                    (5, 0): (223, 52451)},
+                           'decay_rate': {4: 50},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -47.12),
+                                                  (50, -40.49),
+                                                  (64, -23.22),
+                                                  (72, -17.4),
+                                                  (80, -11.63),
+                                                  (86, -7.18),
+                                                  (90, -4.19),
+                                                  (100, -5.76),
+                                                  (110, -2.15),
+                                                  (115, -0.53),
+                                                  (120, -0.17),
+                                                  (122, 0.05),
+                                                  (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -45.98),
+                                               (50, -39.35),
+                                               (64, -23.46),
+                                               (72, -17.4),
+                                               (80, -11.54),
+                                               (86, -7.22),
+                                               (90, -4.36),
+                                               (100, -5.74),
+                                               (110, -2.1),
+                                               (115, -0.38),
+                                               (120, 0.0),
+                                               (122, 0.0),
+                                               (127, 0.0)]},
+                           'loop_repeats': 1,
+                           'pitch_grid': True,
+                           'loop_dual': 1,
+                           'interp_comp': [1, 2, 3, 4, 5, 6],
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'release_rate': {6: 9, 1: 5, 3: 5, 4: 3, 5: 3},
+                           'gate_add': {0: -0.5, 1: -0.3, 3: -0.3, 4: -0.5, 5: -0.5}}},
     'DUO01.PAC': {'set': '83b087bfb110', 'banks': ['DUO01.PAC'], 'rounds': 3, 'score': 0.73, 'treble': True, 'version': 1,
-                  'tune': {'keyoff_clamp': True, 'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94,
-                           'level_db': 2.15, 'time_scale': 1.0,
-                           'gain_db': {1: -3.08, 2: -0.05, 3: 0.29, 4: 1.61, 5: -1.23, 6: -0.43, 7: 1.28,
-                                       (8, 47): 3.34, (8, 75): 2.22, (8, 84): 1.87},
+                  'tune': {'keyoff_join': True,
+                           'keyoff_clamp': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': 3.8,
+                           'time_scale': 1.00588,
+                           'gain_db': {1: -3.08,
+                                       2: -0.64,
+                                       3: 0.29,
+                                       4: 0.88,
+                                       5: -1.23,
+                                       6: -1.59,
+                                       7: 1.28,
+                                       (8, 47): 2.84,
+                                       (8, 75): 2.22,
+                                       (8, 84): 1.87},
                            'decay_dbps': {1: -0.78, 2: -2.43, 3: -2.78, 4: -5.73, 6: -1.38, 7: -5.73},
-                           'upsample': {1: 2, 2: 3, 3: 3, 4: 2, 5: 2, 6: 2, 7: 2}, 'peg': {}, 'adsr': {},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -46.62), (50, -39.45), (64, -22.94), (72, -17.23),
-                                                  (80, -11.33), (86, -7.44), (90, -4.06), (100, -5.65), (110, -2.05),
-                                                  (115, -0.56), (120, -0.01), (122, -0.01), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -48.48), (50, -40.65), (64, -24.08), (72, -18.0),
-                                               (80, -11.99), (86, -7.23), (90, -4.27), (100, -6.07), (110, -1.82),
-                                               (115, -0.57), (120, -0.01), (122, -0.01), (127, 0.0)]},
+                           'upsample': {1: 2, 2: 3, 3: 3, 4: 2, 5: 2, 6: 2, 7: 2},
+                           'peg': {},
+                           'adsr': {(8, 84): (234, 52835),
+                                    (3, 0): (111, 53283),
+                                    (4, 0): (255, 53219),
+                                    (5, 0): (254, 52963)},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -46.62),
+                                                  (50, -39.45),
+                                                  (64, -22.94),
+                                                  (72, -17.23),
+                                                  (80, -11.33),
+                                                  (86, -7.44),
+                                                  (90, -4.06),
+                                                  (100, -5.65),
+                                                  (110, -2.05),
+                                                  (115, -0.56),
+                                                  (120, -0.01),
+                                                  (122, -0.01),
+                                                  (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -48.48),
+                                               (50, -40.65),
+                                               (64, -24.08),
+                                               (72, -18.0),
+                                               (80, -11.99),
+                                               (86, -7.23),
+                                               (90, -4.27),
+                                               (100, -6.07),
+                                               (110, -1.82),
+                                               (115, -0.57),
+                                               (120, -0.01),
+                                               (122, -0.01),
+                                               (127, 0.0)]},
                            'decay_rate': {1: 72, 2: 66, 3: 65, 4: 61, 6: 69, 7: 61},
                            'key_split': {1: [(0, 47, {'layer_upsample': [[0, 8]]}),
                                              (48, 127, {'layer_upsample': [[0, 4]]})]},
-                           'loop_repeats': 1, 'pitch_grid': True, 'loop_dual': 1, 'cents': {2: 1.2}, 'up_wrap': True,
-                           'pan_route': True}},
+                           'loop_repeats': 1,
+                           'pitch_grid': True,
+                           'loop_dual': 1,
+                           'cents': {2: 1.2},
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'layer_gain_db': {(2, 1): 12.0},
+                           'release_rate': {8: 3}}},
     'ST09A.PAC': {'set': 'cf86e4d1a785', 'banks': ['ST09A.PAC'], 'rounds': 2, 'score': 0.9, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 8.92,
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': 8.7,
                            'time_scale': 1.00149,
-                           'gain_db': {1: -2.99, 2: 0.59, 3: -1.28, 4: -1.35, 5: -1.08, 6: 3.76, 7: 3.09, 8: 1.86,
-                                       9: -1.12, (8, 0): 0.6},
-                           'decay_dbps': {4: -16.2, 8: -24.27}, 'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 9: 2},
-                           'peg': {}, 'adsr': {(8, 0): (208, 52807)}, 'loop_repeats': 1, 'pitch_grid': True,
-                           'loop_dual': 1, 'interp_comp': True, 'up_wrap': True, 'pan_route': True}},
+                           'gain_db': {1: -1.81,
+                                       2: 0.59,
+                                       3: -0.42,
+                                       4: -1.35,
+                                       5: -1.08,
+                                       6: 3.76,
+                                       7: 3.09,
+                                       8: 1.86,
+                                       9: -1.12,
+                                       (8, 0): 0.6,
+                                       (1, 0): -1.29},
+                           'decay_dbps': {4: -16.2, 8: -24.27},
+                           'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 9: 2},
+                           'peg': {},
+                           'adsr': {(8, 0): (208, 20867), (4, 0): (143, 52707)},
+                           'loop_repeats': 1,
+                           'pitch_grid': True,
+                           'loop_dual': 1,
+                           'interp_comp': True,
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'release_rate': {3: 5, 7: 4, 8: 3},
+                           'gate_add': {3: -0.15}}},
     'ST10A.PAC': {'set': '510d67d1ed3b', 'banks': ['ST10A.PAC'], 'rounds': 5, 'score': 0.38, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 2.95,
-                           'time_scale': 0.99801,
-                           'gain_db': {1: -1.35, 2: 0.12, 3: 0.12, 4: 1.92, 5: -0.24, 6: 1.18, 7: 1.32, 8: 0.27,
-                                       9: 0.43, 10: 0.27, 11: 0.17, (12, 60): -1.73, (12, 61): 3.99, (12, 62): 4.64,
-                                       (12, 63): -2.26, (5, 0): 1.48},
-                           'decay_dbps': {2: -1.21, 3: -1.21, 4: -32.4, 5: -27.0, 6: -0.64, 7: -0.64, 8: -12.6,
-                                          9: -12.6, 10: -4.16, 11: -4.16},
-                           'upsample': {1: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2, 9: 2, 10: 2, 11: 2, 12: 2}, 'peg': {},
-                           'adsr': {(5, 0): (210, 52750)},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -48.6), (50, -41.2), (64, -24.1), (72, -18.0),
-                                                  (80, -12.0), (86, -7.2), (90, -4.3), (100, -6.0), (110, -1.9),
-                                                  (115, -0.6), (120, 0.0), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -46.93), (50, -39.89), (64, -23.27), (72, -17.29),
-                                               (80, -11.57), (86, -7.26), (90, -4.26), (100, -5.66), (110, -2.18),
-                                               (115, -0.43), (120, 0.0), (122, 0.0), (127, 0.0)]},
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': 2.36,
+                           'time_scale': 0.99915,
+                           'gain_db': {1: -1.35,
+                                       2: 0.12,
+                                       3: 0.12,
+                                       4: 1.92,
+                                       5: -1.98,
+                                       6: 1.18,
+                                       7: 1.32,
+                                       8: 0.27,
+                                       9: 0.43,
+                                       10: 0.27,
+                                       11: 0.17,
+                                       (12, 60): -1.73,
+                                       (12, 61): 3.99,
+                                       (12, 62): 4.64,
+                                       (12, 63): -2.26,
+                                       (5, 0): 0.61,
+                                       (1, 0): -1.86},
+                           'decay_dbps': {2: -1.21,
+                                          3: -1.21,
+                                          4: -32.4,
+                                          5: -27.0,
+                                          6: -0.64,
+                                          7: -0.64,
+                                          8: -12.6,
+                                          9: -12.6,
+                                          10: -4.16,
+                                          11: -4.16},
+                           'upsample': {1: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2, 9: 2, 10: 2, 11: 2, 12: 2},
+                           'peg': {},
+                           'adsr': {(5, 0): (209, 20803),
+                                    (2, 91): (111, 53475),
+                                    (3, 91): (111, 53475),
+                                    (8, 0): (4582, 52899),
+                                    (9, 0): (4582, 52899)},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -48.6),
+                                                  (50, -41.2),
+                                                  (64, -24.1),
+                                                  (72, -18.0),
+                                                  (80, -12.0),
+                                                  (86, -7.2),
+                                                  (90, -4.3),
+                                                  (100, -6.0),
+                                                  (110, -1.9),
+                                                  (115, -0.6),
+                                                  (120, 0.0),
+                                                  (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -46.93),
+                                               (50, -39.89),
+                                               (64, -23.27),
+                                               (72, -17.29),
+                                               (80, -11.57),
+                                               (86, -7.26),
+                                               (90, -4.26),
+                                               (100, -5.66),
+                                               (110, -2.18),
+                                               (115, -0.43),
+                                               (120, 0.0),
+                                               (122, 0.0),
+                                               (127, 0.0)]},
                            'decay_rate': {2: 70, 3: 70, 4: 53, 5: 55, 6: 73, 7: 73, 8: 57, 9: 57, 10: 63, 11: 63},
-                           'loop_repeats': 1, 'pitch_grid': True, 'loop_dual': 1,
-                           'interp_comp': [1, 2, 3, 6, 7, 8, 9, 10, 11, 12], 'up_wrap': True, 'pan_route': True}},
+                           'loop_repeats': 1,
+                           'pitch_grid': True,
+                           'loop_dual': 1,
+                           'detune_exact': [10, 11],
+                           'interp_comp': [1, 2, 3, 6, 7, 8, 9, 10, 11, 12],
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'release_rate': {5: 3, 12: 6},
+                           'gate_add': {14: -0.5}}},
     'ST11A.PAC': {'set': '870ac684bbda', 'banks': ['ST11A.PAC'], 'rounds': 3, 'score': 0.69, 'treble': True, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 2.49,
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': 1.91,
                            'time_scale': 1.00648,
-                           'gain_db': {1: 1.92, 2: 3.64, 3: -0.02, 4: -0.07, 5: 1.94, 6: 1.92, (7, 60): 1.36,
-                                       (7, 61): -0.05, (7, 62): 0.64, (7, 64): 8.22},
-                           'decay_dbps': {1: -0.3}, 'upsample': {1: 2, 2: 2, 3: 4, 4: 4, 5: 2, 6: 2, 7: 2}, 'peg': {},
-                           'adsr': {}, 'decay_rate': {1: 127},
+                           'gain_db': {1: 1.92,
+                                       2: 3.64,
+                                       3: 0.9,
+                                       4: 1.05,
+                                       5: 1.94,
+                                       6: 1.92,
+                                       (7, 60): 1.86,
+                                       (7, 61): -0.05,
+                                       (7, 62): 0.64,
+                                       (7, 64): 8.84},
+                           'decay_dbps': {1: -0.3},
+                           'upsample': {1: 2, 2: 2, 3: 4, 4: 4, 5: 2, 6: 2, 7: 2},
+                           'peg': {},
+                           'adsr': {(2, 0): (6394, 53091),
+                                    (2, 43): (6650, 53091),
+                                    (3, 0): (218, 52771),
+                                    (4, 0): (218, 52771)},
+                           'decay_rate': {1: 127},
                            'key_split': {2: [(0, 42, {'layer_upsample': [[0, 4]]}),
                                              (43, 127, {'layer_upsample': [[0, 2]]})]},
-                           'loop_repeats': 1, 'layer_gain_db': {(1, 1): 4.0, (1, 0): -2.0}, 'loop_dual': 1,
-                           'interp_comp': [1, 2, 3, 4, 5, 6, 7], 'up_wrap': True, 'pan_route': True}},
+                           'loop_repeats': 1,
+                           'layer_gain_db': {(1, 1): 6.6, (1, 0): -2.0},
+                           'loop_dual': 1,
+                           'interp_comp': [1, 2, 3, 4, 5, 6, 7],
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'gate_add': {9: -0.15}}},
     'ST12A.PAC': {'set': '8802236a8568', 'banks': ['ST12A.PAC'], 'rounds': 2, 'score': 0.69, 'treble': True, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 10.5,
-                           'time_scale': 1.01147,
-                           'gain_db': {1: -0.09, 2: 1.41, 3: 1.5, 4: 0.32, 5: 0.22, 6: -5.05, 7: -5.22, (8, 47): 0.01,
-                                       (8, 76): 0.43, (8, 77): -0.34},
-                           'decay_dbps': {6: -16.14, 7: -16.07},
-                           'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2}, 'peg': {}, 'adsr': {},
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': 8.48,
+                           'time_scale': 1.01336,
+                           'gain_db': {1: -0.09,
+                                       2: -0.6,
+                                       3: -0.5,
+                                       4: 0.32,
+                                       5: 0.22,
+                                       6: -5.8,
+                                       7: -5.22,
+                                       (8, 47): 0.01,
+                                       (8, 76): 0.43,
+                                       (8, 77): -0.34},
+                           'decay_dbps': {6: -16.14, 7: -16.07, 2: -41.6, 3: -41.6},
+                           'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2},
+                           'peg': {},
+                           'adsr': {(2, 0): (201, 52515),
+                                    (2, 55): (222, 52451),
+                                    (2, 67): (201, 52515),
+                                    (3, 0): (201, 52515),
+                                    (3, 55): (222, 52451),
+                                    (3, 67): (201, 52515),
+                                    (6, 0): (218, 52771),
+                                    (7, 0): (218, 52771)},
                            'key_split': {2: [(0, 54, {'layer_upsample': [[0, 8]]}),
                                              (55, 66, {'layer_upsample': [[0, 4]]}),
                                              (67, 127, {'layer_upsample': [[0, 2]]})],
                                          3: [(0, 54, {'layer_upsample': [[0, 8]]}),
                                              (55, 66, {'layer_upsample': [[0, 4]]}),
                                              (67, 127, {'layer_upsample': [[0, 2]]})]},
-                           'loop_repeats': 1, 'pitch_grid': True, 'loop_dual': 1, 'interp_comp': True,
-                           'up_wrap': True, 'pan_route': True}},
+                           'loop_repeats': 1,
+                           'pitch_grid': True,
+                           'loop_dual': 1,
+                           'interp_comp': True,
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'decay_rate': {2: 52, 3: 52},
+                           'release_rate': {1: 3, 4: 3, 5: 3}}},
     'STBOS.PAC': {'set': '317971628191', 'banks': ['STBOS.PAC'], 'rounds': 6, 'score': 1.23, 'treble': True, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 4.64,
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': 1.02,
                            'time_scale': 1.00199,
-                           'gain_db': {1: -0.52, 2: 0.32, 3: -0.26, 4: -0.27, 5: 6.83, 6: -2.03, 7: -1.78,
-                                       (8, 47): -0.31, (8, 60): -0.39, (8, 61): -0.5, (8, 62): -80.0},
-                           'decay_dbps': {4: -0.32}, 'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2},
-                           'peg': {}, 'adsr': {},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -36.21), (50, -28.11), (64, -18.1), (72, -11.91),
-                                                  (80, -5.99), (86, -1.19), (90, 0.03), (100, -0.01), (110, -1.24),
-                                                  (115, -0.54), (120, -0.49), (122, -0.01), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -36.37), (50, -28.45), (64, -18.19), (72, -11.99),
-                                               (80, -6.11), (86, -1.24), (90, 0.02), (100, -0.03), (110, -1.23),
-                                               (115, -0.66), (120, -0.59), (122, 0.0), (127, 0.0)]},
+                           'gain_db': {1: -0.52,
+                                       2: -0.32,
+                                       3: -0.26,
+                                       4: -0.27,
+                                       5: 7.83,
+                                       6: -2.03,
+                                       7: -1.78,
+                                       (8, 47): -0.31,
+                                       (8, 60): -0.39,
+                                       (8, 61): -1.15,
+                                       (8, 62): -80.0},
+                           'decay_dbps': {4: -0.32},
+                           'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2},
+                           'peg': {},
+                           'adsr': {(2, 0): (249, 53091),
+                                    (3, 0): (249, 53091),
+                                    (4, 0): (143, 53283),
+                                    (4, 49): (175, 53283),
+                                    (5, 0): (249, 53091),
+                                    (7, 0): (143, 53219)},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -36.21),
+                                                  (50, -28.11),
+                                                  (64, -18.1),
+                                                  (72, -11.91),
+                                                  (80, -5.99),
+                                                  (86, -1.19),
+                                                  (90, 0.03),
+                                                  (100, -0.01),
+                                                  (110, -1.24),
+                                                  (115, -0.54),
+                                                  (120, -0.49),
+                                                  (122, -0.01),
+                                                  (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -36.37),
+                                               (50, -28.45),
+                                               (64, -18.19),
+                                               (72, -11.99),
+                                               (80, -6.11),
+                                               (86, -1.24),
+                                               (90, 0.02),
+                                               (100, -0.03),
+                                               (110, -1.23),
+                                               (115, -0.66),
+                                               (120, -0.59),
+                                               (122, 0.0),
+                                               (127, 0.0)]},
                            'decay_rate': {4: 77},
                            'key_split': {4: [(0, 48, {'layer_upsample': [[0, 4]]}),
                                              (49, 127, {'layer_upsample': [[0, 2]]})]},
-                           'loop_repeats': 1, 'pitch_grid': True, 'loop_dual': 1,
+                           'loop_repeats': 1,
+                           'pitch_grid': True,
+                           'loop_dual': 1,
                            'cc7_mid': {1: ('hold', [[10, -0.5], [35, -1.0], [65, -2.6], [100, -4.1], [120, -5.6]]),
                                        2: ('hold', [[10, 1.0], [35, -0.6], [65, -2.6], [95, -4.4], [120, -5.7]]),
                                        3: 'cut',
                                        4: ('hold', [[10, 4.6], [35, 3.8], [65, 3.5], [90, 3.4], [108, 3.2]]),
-                                       5: 'cut', (4, 55): 'cut'},
-                           'interp_comp': True, 'up_wrap': True, 'pan_route': True}},
+                                       5: 'cut',
+                                       (4, 55): 'cut'},
+                           'interp_comp': True,
+                           'up_wrap': True,
+                           'pan_route': True}},
     'FORTE2.PAC': {'set': '0945db1569a6', 'banks': ['FORTE2.PAC'], 'rounds': 4, 'score': 0.83, 'treble': True, 'version': 1,
-                   'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 6.74,
+                   'tune': {'keyoff_join': True,
+                            'reverb': False,
+                            'seq_res_scale': 10,
+                            'gate_frames': 59.94,
+                            'level_db': 6.92,
                             'time_scale': 1.00697,
-                            'gain_db': {1: -3.92, 2: 1.71, 3: -0.96, 4: 4.96, 5: -0.33, 6: -0.24, 7: 1.48, 8: -4.18,
-                                        (9, 60): 1.72, (9, 61): 1.22, (9, 62): 1.56, (9, 63): 1.71, (1, 0): -4.48,
-                                        (1, 66): -4.48, (2, 0): 0.78, (4, 0): 3.89, (7, 0): 2.71, (8, 0): -5.01},
-                            'decay_dbps': {1: -10.84, 5: -4.16, 6: -4.16}, 'upsample': {2: 2, 3: 2, 7: 2, 8: 2, 9: 2},
-                            'peg': {}, 'adsr': {},
-                            'vel_db': {'melodic': [(0, -90.0), (40, -46.26), (50, -39.94), (64, -23.55), (72, -17.4),
-                                                   (80, -11.78), (86, -7.39), (90, -4.4), (100, -5.82), (110, -2.22),
-                                                   (115, -0.49), (120, 0.02), (122, -0.01), (127, 0.0)],
-                                       'drum': [(0, -90.0), (40, -48.4), (50, -41.1), (64, -24.21), (72, -17.93),
-                                                (80, -12.07), (86, -7.21), (90, -4.11), (100, -6.03), (110, -1.77),
-                                                (115, -0.59), (120, -0.06), (122, -0.02), (127, 0.0)]},
+                            'gain_db': {1: -3.92,
+                                        2: 3.01,
+                                        3: -0.96,
+                                        4: 3.46,
+                                        5: -0.33,
+                                        6: -0.24,
+                                        7: 1.48,
+                                        8: -1.72,
+                                        (9, 60): 1.72,
+                                        (9, 61): 1.22,
+                                        (9, 62): 1.56,
+                                        (9, 63): 1.71,
+                                        (1, 0): -5.08,
+                                        (1, 66): -5.08,
+                                        (2, 0): 1.43,
+                                        (4, 0): 2.39,
+                                        (7, 0): 2.71,
+                                        (8, 0): -3.78},
+                            'decay_dbps': {1: -10.84, 5: -4.16, 6: -4.16},
+                            'upsample': {2: 2, 3: 2, 7: 2, 8: 2, 9: 2},
+                            'peg': {},
+                            'adsr': {(2, 0): (254, 52963), (4, 0): (234, 52835), (8, 0): (202, 52517)},
+                            'vel_db': {'melodic': [(0, -90.0),
+                                                   (40, -46.26),
+                                                   (50, -39.94),
+                                                   (64, -23.55),
+                                                   (72, -17.4),
+                                                   (80, -11.78),
+                                                   (86, -7.39),
+                                                   (90, -4.4),
+                                                   (100, -5.82),
+                                                   (110, -2.22),
+                                                   (115, -0.49),
+                                                   (120, 0.02),
+                                                   (122, -0.01),
+                                                   (127, 0.0)],
+                                       'drum': [(0, -90.0),
+                                                (40, -48.4),
+                                                (50, -41.1),
+                                                (64, -24.21),
+                                                (72, -17.93),
+                                                (80, -12.07),
+                                                (86, -7.21),
+                                                (90, -4.11),
+                                                (100, -6.03),
+                                                (110, -1.77),
+                                                (115, -0.59),
+                                                (120, -0.06),
+                                                (122, -0.02),
+                                                (127, 0.0)]},
                             'decay_rate': {1: 58, 5: 63, 6: 63},
                             'key_split': {1: [(0, 65, {'layer_upsample': [[0, 2], [1, 1], [2, 2], [3, 1]]}),
                                               (66, 127, {'layer_upsample': [[0, 1], [1, 1], [2, 1], [3, 1]]})],
                                           3: [(0, 47, {'layer_upsample': [[0, 8]]}),
                                               (48, 127, {'layer_upsample': [[0, 4]]})]},
-                            'loop_repeats': 1, 'pitch_grid': True, 'loop_dual': 1, 'cents': {1: 4.4, 4: 1.3},
-                            'interp_comp': True, 'up_wrap': True, 'pan_route': True}},
+                            'loop_repeats': 1,
+                            'pitch_grid': True,
+                            'loop_dual': 1,
+                            'cents': {1: 4.4, 4: 1.3},
+                            'interp_comp': True,
+                            'up_wrap': True,
+                            'pan_route': True,
+                            'layer_gain_db': {(1, 1): 9.8, (1, 3): 9.8, (4, 1): 3.8},
+                            'release_rate': {9: 3, 2: 3, 3: 4, 8: 5},
+                            'gate_add': {8: -0.3}}},
     'WILY1.PAC': {'set': '9c36a13d4bd0', 'banks': ['WILY1.PAC', 'WILY2B.PAC'], 'rounds': 6, 'score': 1.62, 'version': 1,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 3.44,
-                           'time_scale': 1.0,
-                           'gain_db': {1: 3.36, 2: 2.57, 3: 2.77, 4: 2.51, 5: 2.42, 6: -2.39, 8: 0.07, 9: 0.15,
-                                       10: 3.55, (7, 60): -0.0, (7, 61): 0.76, (7, 62): 2.32},
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': 0.67,
+                           'time_scale': 1.00466,
+                           'gain_db': {1: 3.36,
+                                       2: 2.57,
+                                       3: 2.77,
+                                       4: 2.51,
+                                       5: 2.42,
+                                       6: -1.49,
+                                       8: 0.07,
+                                       9: 0.15,
+                                       10: 3.55,
+                                       (7, 60): -0.0,
+                                       (7, 61): 0.76,
+                                       (7, 62): 2.32},
                            'decay_dbps': {1: -2.04, 2: -9.05, 4: -9.05, 5: -9.05, 6: -0.37, 10: -3.16},
-                           'upsample': {1: 2, 6: 2, 7: 2, 10: 2}, 'peg': {}, 'adsr': {},
-                           'decay_rate': {1: 67, 2: 59, 4: 59, 5: 59, 6: 76, 10: 64}, 'loop_repeats': 1,
-                           'pitch_grid': True, 'loop_dual': 1, 'interp_comp': True, 'layer_upsample': {(7, 2): 4},
-                           'spu_low': True, 'up_wrap': True, 'pan_route': True}},
+                           'upsample': {1: 2, 6: 2, 7: 2, 10: 2},
+                           'peg': {},
+                           'adsr': {(10, 0): (5631, 53475),
+                                    (3, 0): (127, 52965),
+                                    (4, 108): (143, 52709),
+                                    (6, 0): (143, 53219),
+                                    (7, 61): (217, 52771)},
+                           'decay_rate': {1: 67, 2: 59, 4: 59, 5: 59, 6: 60, 10: 64},
+                           'loop_repeats': 1,
+                           'pitch_grid': True,
+                           'loop_dual': 1,
+                           'interp_comp': True,
+                           'layer_upsample': {(7, 2): 4},
+                           'spu_low': True,
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'release_rate': {2: 5, 3: 5, 4: 5, 7: 3}}},
     'WILY2C.PAC': {'set': '0038848621b1', 'banks': ['WILY2C.PAC'], 'rounds': 6, 'score': 1.45, 'treble': True, 'version': 1,
-                   'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 6.32,
+                   'tune': {'keyoff_join': True,
+                            'reverb': False,
+                            'seq_res_scale': 10,
+                            'gate_frames': 59.94,
+                            'level_db': 5.26,
                             'time_scale': 1.00149,
-                            'gain_db': {1: -1.28, 2: -2.71, 3: 0.49, 4: 0.0, 5: -1.25, 6: 1.42, 7: 1.12,
-                                        (8, 47): 0.62, (8, 81): 0.76, (8, 84): -0.33, (8, 74): -0.41, (8, 75): -0.22,
-                                        (8, 86): -4.15, (8, 87): -4.13, (8, 88): -4.15, (4, 0): 2.39, (5, 0): -0.06},
+                            'gain_db': {1: -0.59,
+                                        2: -1.82,
+                                        3: -0.11,
+                                        4: 1.42,
+                                        5: -3.33,
+                                        6: 1.42,
+                                        7: 1.12,
+                                        (8, 47): 0.62,
+                                        (8, 81): 0.76,
+                                        (8, 84): -0.33,
+                                        (8, 74): -0.41,
+                                        (8, 75): -0.22,
+                                        (8, 86): -4.15,
+                                        (8, 87): -4.13,
+                                        (8, 88): -4.15,
+                                        (4, 0): 3.04,
+                                        (5, 0): -1.04},
                             'decay_dbps': {2: -15.09, 6: -0.96, 7: -12.11},
-                            'upsample': {2: 2, 3: 2, 4: 2, 5: 2, 7: 2}, 'peg': {},
-                            'adsr': {(4, 0): (201, 53216), (5, 0): (218, 52768), (8, 81): (194, 52524)},
-                            'layer_upsample': {(8, 0): 1, (8, 1): 1, (8, 2): 2, (8, 3): 2, (8, 4): 2, (8, 5): 2,
-                                               (8, 6): 2, (8, 7): 2},
-                            'loop_repeats': 1, 'pitch_grid': True, 'loop_dual': 1, 'cents': {3: 1.6, 4: 1.1},
-                            'interp_comp': True, 'spu_low': True, 'up_wrap': True, 'pan_route': True}},
+                            'upsample': {2: 2, 3: 2, 4: 2, 5: 2, 7: 2},
+                            'peg': {},
+                            'adsr': {(4, 0): (201, 53216),
+                                     (5, 0): (224, 21152),
+                                     (8, 81): (194, 52524),
+                                     (2, 0): (234, 52835)},
+                            'layer_upsample': {(8, 0): 1,
+                                               (8, 1): 1,
+                                               (8, 2): 2,
+                                               (8, 3): 2,
+                                               (8, 4): 2,
+                                               (8, 5): 2,
+                                               (8, 6): 2,
+                                               (8, 7): 2},
+                            'loop_repeats': 1,
+                            'pitch_grid': True,
+                            'loop_dual': 1,
+                            'cents': {3: 1.6, 4: 1.1},
+                            'interp_comp': True,
+                            'spu_low': True,
+                            'up_wrap': True,
+                            'pan_route': True,
+                            'layer_gain_db': {(3, 1): 1.9, (4, 1): 12.0},
+                            'release_rate': {2: 3}}},
     'WILY3C.PAC': {'set': '53af15dd4505', 'banks': ['WILY3C.PAC'], 'rounds': 2, 'score': 0.95, 'version': 1,
-                   'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 3.8,
+                   'tune': {'keyoff_join': True,
+                            'reverb': False,
+                            'seq_res_scale': 10,
+                            'gate_frames': 59.94,
+                            'level_db': -1.41,
                             'time_scale': 1.00549,
-                            'gain_db': {1: -1.43, 2: -1.84, 3: 1.56, 4: 1.43, 5: 1.51, 6: -1.88, (7, 60): -1.84,
-                                        (7, 61): 2.5, (7, 62): -2.17, (7, 63): -1.84},
+                            'gain_db': {1: -1.43,
+                                        2: -1.34,
+                                        3: 1.56,
+                                        4: 1.96,
+                                        5: 2.04,
+                                        6: -1.88,
+                                        (7, 60): -1.84,
+                                        (7, 61): 2.5,
+                                        (7, 62): -2.17,
+                                        (7, 63): -1.84},
                             'decay_dbps': {1: -0.79, 2: -24.16, 6: -24.17},
-                            'upsample': {1: 2, 2: 2, 3: 2, 6: 2, 7: 2}, 'peg': {}, 'adsr': {},
-                            'vel_db': {'melodic': [(0, -90.0), (40, -47.4), (50, -40.44), (64, -23.79), (72, -17.61),
-                                                   (80, -11.89), (86, -7.2), (90, -4.33), (100, -5.69), (110, -2.09),
-                                                   (115, -0.42), (120, 0.01), (122, 0.02), (127, 0.0)],
-                                       'drum': [(0, -90.0), (40, -47.58), (50, -40.2), (64, -23.53), (72, -17.61),
-                                                (80, -11.74), (86, -7.11), (90, -3.96), (100, -5.86), (110, -1.75),
-                                                (115, -0.56), (120, 0.0), (122, 0.0), (127, 0.0)]},
-                            'loop_repeats': 1, 'pitch_grid': True, 'loop_dual': 1,
-                            'interp_comp': [1, 2, 3, 4, 5, 6, 7], 'up_wrap': True, 'pan_route': True}},
+                            'upsample': {1: 2, 2: 2, 3: 2, 6: 2, 7: 2},
+                            'peg': {},
+                            'adsr': {(2, 0): (210, 52771), (6, 0): (210, 52775)},
+                            'vel_db': {'melodic': [(0, -90.0),
+                                                   (40, -47.4),
+                                                   (50, -40.44),
+                                                   (64, -23.79),
+                                                   (72, -17.61),
+                                                   (80, -11.89),
+                                                   (86, -7.2),
+                                                   (90, -4.33),
+                                                   (100, -5.69),
+                                                   (110, -2.09),
+                                                   (115, -0.42),
+                                                   (120, 0.01),
+                                                   (122, 0.02),
+                                                   (127, 0.0)],
+                                       'drum': [(0, -90.0),
+                                                (40, -47.58),
+                                                (50, -40.2),
+                                                (64, -23.53),
+                                                (72, -17.61),
+                                                (80, -11.74),
+                                                (86, -7.11),
+                                                (90, -3.96),
+                                                (100, -5.86),
+                                                (110, -1.75),
+                                                (115, -0.56),
+                                                (120, 0.0),
+                                                (122, 0.0),
+                                                (127, 0.0)]},
+                            'loop_repeats': 1,
+                            'pitch_grid': True,
+                            'loop_dual': 1,
+                            'interp_comp': [1, 2, 3, 4, 5, 6, 7],
+                            'up_wrap': True,
+                            'pan_route': True,
+                            'release_rate': {6: 7},
+                            'gate_add': {6: -0.5, 7: -0.15, 9: -0.15}}},
     'BS06C.PAC': {'set': '4c063f20cc11', 'banks': ['BS06C.PAC'], 'rounds': 5, 'score': 0.47, 'version': 1,
-                  'tune': {'keyoff_clamp': True, 'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94,
-                           'level_db': -2.08, 'time_scale': 1.0,
+                  'tune': {'keyoff_join': True, 'keyoff_clamp': True, 'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94,
+                           'level_db': -3.89, 'time_scale': 1.0,
                            'gain_db': {1: -0.04, 2: -0.24, 3: -0.23, 4: 1.84, 5: 0.08, (7, 45): -1.18, (7, 51): -1.32,
                                        (7, 77): 1.47, (7, 81): 8.41, (7, 88): -0.88, (7, 87): -0.58, (7, 84): -0.74},
                            'decay_dbps': {2: -9.05, 3: -9.05, 4: -31.5}, 'upsample': {1: 2, 2: 2, 3: 2, 7: 2},
@@ -4416,49 +6488,156 @@ SAT_TUNES = {
                            'pitch_grid': True, 'loop_dual': 1, 'interp_comp': True, 'up_wrap': True,
                            'pan_route': True}},
     'BSCLR.PAC': {'set': 'd943388f10c5', 'banks': ['BSCLR.PAC'], 'rounds': 2, 'score': 0.9, 'treble': True, 'version': 2,
-                  'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 0.72,
+                  'tune': {'keyoff_join': True,
+                           'reverb': False,
+                           'seq_res_scale': 10,
+                           'gate_frames': 59.94,
+                           'level_db': -3.18,
                            'time_scale': 1.00399,
-                           'gain_db': {1: 0.17, 2: -1.12, 3: -0.92, 4: -0.12, 5: 1.17, 6: 1.46, 7: 1.2,
-                                       (8, 60): -0.26, (8, 61): -0.56, (8, 64): -0.4, (8, 62): -0.34, (8, 63): -0.41,
-                                       (2, 0): -0.14, (3, 0): 1.47},
-                           'decay_dbps': {}, 'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2}, 'peg': {},
-                           'adsr': {(1, 0): (218, 52771), (1, 55): (218, 52771), (2, 0): (209, 52899),
-                                    (2, 56): (210, 20643), (2, 60): (210, 52771), (2, 65): (209, 52899),
-                                    (2, 69): (209, 52899), (3, 0): (209, 52899), (3, 56): (209, 52899),
-                                    (3, 60): (209, 52899), (3, 64): (209, 52899), (3, 68): (209, 52899),
-                                    (4, 0): (209, 52899), (4, 46): (209, 20771)},
+                           'gain_db': {1: 0.17,
+                                       2: -1.12,
+                                       3: -0.92,
+                                       4: -0.12,
+                                       5: 1.17,
+                                       6: 1.46,
+                                       7: 1.2,
+                                       (8, 60): -0.26,
+                                       (8, 61): -0.56,
+                                       (8, 64): -0.4,
+                                       (8, 62): -0.34,
+                                       (8, 63): -0.41,
+                                       (2, 0): -0.14,
+                                       (3, 0): 1.47},
+                           'decay_dbps': {},
+                           'upsample': {1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2},
+                           'peg': {},
+                           'adsr': {(1, 0): (219, 52771),
+                                    (1, 55): (218, 52771),
+                                    (2, 0): (209, 52899),
+                                    (2, 56): (210, 20643),
+                                    (2, 60): (210, 52771),
+                                    (2, 65): (209, 52899),
+                                    (2, 69): (209, 52899),
+                                    (3, 0): (208, 21157),
+                                    (3, 56): (209, 52899),
+                                    (3, 60): (209, 52899),
+                                    (3, 64): (209, 52899),
+                                    (3, 68): (209, 52899),
+                                    (4, 0): (208, 21093),
+                                    (4, 46): (209, 20771)},
                            'key_split': {1: [(0, 127, {'layer_upsample': [[0, 8]]})],
                                          4: [(0, 127, {'layer_upsample': [[0, 4], [1, 4]]})]},
-                           'cents': {1: 4.3, 2: 4.3, 3: 4.3, 4: 4.3, 5: 4.3, 6: 4.3, 7: 4.3, (1, 55): 3.0,
-                                     (3, 60): 0.7, (3, 64): 0.8, (3, 68): 4.9, (2, 0): 1.5, (2, 60): 1.6,
-                                     (2, 69): 1.9, (4, 0): 2.7},
+                           'cents': {1: 4.3,
+                                     2: 4.3,
+                                     3: 4.3,
+                                     4: 4.3,
+                                     5: 4.3,
+                                     6: 4.3,
+                                     7: 4.3,
+                                     (1, 55): 3.0,
+                                     (3, 60): 0.7,
+                                     (3, 64): 0.8,
+                                     (3, 68): 4.9,
+                                     (2, 0): 1.5,
+                                     (2, 60): 1.6,
+                                     (2, 69): 1.9,
+                                     (4, 0): 2.7},
                            'cc10_map': {6: [(0, 0), (32, 19), (64, 64), (96, 111), (127, 127)],
                                         7: [(0, 0), (32, 19), (64, 64), (96, 111), (127, 127)]},
-                           'vel_db': {'melodic': [(0, -90.0), (40, -48.19), (50, -41.55), (64, -24.03), (72, -18.21),
-                                                  (80, -11.94), (86, -7.22), (90, -4.72), (100, -6.33), (110, -1.87),
-                                                  (115, -0.7), (120, -0.28), (122, 0.19), (127, 0.0)],
-                                      3: [(0, -90.0), (40, -49.43), (50, -41.46), (64, -24.37), (72, -18.69),
-                                          (80, -12.79), (86, -8.49), (90, -5.28), (100, -7.05), (110, -3.05),
-                                          (115, -0.91), (120, -0.82), (122, -0.71), (127, 0.0)],
-                                      'drum': [(0, -90.0), (40, -47.04), (50, -41.22), (64, -23.79), (72, -17.74),
-                                               (80, -12.09), (86, -7.06), (90, -3.78), (100, -5.61), (110, -1.75),
-                                               (115, -0.41), (120, 0.29), (122, 0.0), (127, 0.0)]},
-                           'loop_repeats': 1, 'loop_dual': 1, 'interp_comp': True, 'up_wrap': True, 'pan_route': True}},
+                           'vel_db': {'melodic': [(0, -90.0),
+                                                  (40, -48.19),
+                                                  (50, -41.55),
+                                                  (64, -24.03),
+                                                  (72, -18.21),
+                                                  (80, -11.94),
+                                                  (86, -7.22),
+                                                  (90, -4.72),
+                                                  (100, -6.33),
+                                                  (110, -1.87),
+                                                  (115, -0.7),
+                                                  (120, -0.28),
+                                                  (122, 0.19),
+                                                  (127, 0.0)],
+                                      3: [(0, -90.0),
+                                          (40, -49.43),
+                                          (50, -41.46),
+                                          (64, -24.37),
+                                          (72, -18.69),
+                                          (80, -12.79),
+                                          (86, -8.49),
+                                          (90, -5.28),
+                                          (100, -7.05),
+                                          (110, -3.05),
+                                          (115, -0.91),
+                                          (120, -0.82),
+                                          (122, -0.71),
+                                          (127, 0.0)],
+                                      'drum': [(0, -90.0),
+                                               (40, -47.04),
+                                               (50, -41.22),
+                                               (64, -23.79),
+                                               (72, -17.74),
+                                               (80, -12.09),
+                                               (86, -7.06),
+                                               (90, -3.78),
+                                               (100, -5.61),
+                                               (110, -1.75),
+                                               (115, -0.41),
+                                               (120, 0.29),
+                                               (122, 0.0),
+                                               (127, 0.0)]},
+                           'loop_repeats': 1,
+                           'loop_dual': 1,
+                           'interp_comp': True,
+                           'up_wrap': True,
+                           'pan_route': True,
+                           'release_rate': {8: 5, 3: 5, 4: 5},
+                           'gate_add': {0: -0.3, 4: -0.3}}},
     'WILY3B.PAC': {'set': '8d078bf42a6f', 'banks': ['WILY3B.PAC'], 'rounds': 3, 'score': 0.77, 'version': 2,
-                   'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': -1.02,
-                            'time_scale': 1.0215, 'gain_db': {1: 1.44, 2: 0.03, 3: 0.06, 4: 0.17, 5: 0.2, 6: -1.76},
-                            'decay_dbps': {}, 'upsample': {1: 2, 2: 2, 3: 2, 4: 4, 5: 4, 6: 2}, 'peg': {},
-                            'adsr': {(1, 0): (247, 20899), (1, 47): (233, 20771), (2, 0): (230, 53091),
-                                     (2, 72): (230, 53091), (2, 77): (230, 53091), (3, 0): (230, 53091),
-                                     (3, 72): (230, 53091), (3, 77): (230, 53091), (6, 0): (251, 53283),
+                   'tune': {'keyoff_join': True,
+                            'reverb': False,
+                            'seq_res_scale': 10,
+                            'gate_frames': 59.94,
+                            'level_db': -0.48,
+                            'time_scale': 1.0215,
+                            'gain_db': {1: -0.04, 2: 0.03, 3: 0.06, 4: 0.17, 5: 0.8, 6: 0.0},
+                            'decay_dbps': {},
+                            'upsample': {1: 2, 2: 2, 3: 2, 4: 4, 5: 4, 6: 2},
+                            'peg': {},
+                            'adsr': {(1, 0): (255, 53219),
+                                     (1, 47): (233, 20771),
+                                     (2, 0): (255, 52963),
+                                     (2, 72): (230, 53091),
+                                     (2, 77): (230, 53091),
+                                     (3, 0): (255, 52963),
+                                     (3, 72): (230, 53091),
+                                     (3, 77): (230, 53091),
+                                     (6, 0): (255, 53219),
                                      (6, 47): (252, 20707)},
-                            'vel_db': {'melodic': [(0, -90.0), (40, -46.97), (50, -40.19), (64, -23.5), (72, -17.25),
-                                                   (80, -11.73), (86, -7.33), (90, -4.27), (100, -5.56), (110, -2.19),
-                                                   (115, -0.42), (120, 0.01), (122, 0.03), (127, 0.0)]},
-                            'cents': {2: -1.1, 3: -1.0}, 'loop_repeats': 1, 'pitch_grid': True, 'loop_dual': 1,
-                            'interp_comp': [1, 4, 5, 6], 'spu_low': True, 'up_wrap': True, 'pan_route': True}},
+                            'vel_db': {'melodic': [(0, -90.0),
+                                                   (40, -46.97),
+                                                   (50, -40.19),
+                                                   (64, -23.5),
+                                                   (72, -17.25),
+                                                   (80, -11.73),
+                                                   (86, -7.33),
+                                                   (90, -4.27),
+                                                   (100, -5.56),
+                                                   (110, -2.19),
+                                                   (115, -0.42),
+                                                   (120, 0.01),
+                                                   (122, 0.03),
+                                                   (127, 0.0)]},
+                            'cents': {2: -1.1, 3: -1.0},
+                            'loop_repeats': 1,
+                            'pitch_grid': True,
+                            'loop_dual': 1,
+                            'interp_comp': [1, 4, 5, 6],
+                            'spu_low': True,
+                            'up_wrap': True,
+                            'pan_route': True}},
     'WILYMAP.PAC': {'set': 'cd360fe138af', 'banks': ['WILYMAP.PAC'], 'rounds': 6, 'score': 1.3, 'version': 1,
-                    'tune': {'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 6.98,
+                    'tune': {'keyoff_join': True, 'reverb': False, 'seq_res_scale': 10, 'gate_frames': 59.94, 'level_db': 7.52,
                              'time_scale': 1.005,
                              'gain_db': {1: 1.29, 2: 0.49, 3: 0.48, 4: 0.51, 5: -5.4, (3, 0): -0.46},
                              'decay_dbps': {1: -4.94, 2: -4.16, 3: -9.05, 4: -9.05, 5: -14.46},
@@ -4474,6 +6653,7 @@ SAT_TUNES = {
 MUSIC_TUNE = {b: v['tune'] for v in SAT_TUNES.values() for b in v['banks']}
 
 def _interp_db(curve, v):
+    """Linearly interpolate a decibel value from a piecewise curve of (x, dB) points."""
     xs, ys = zip(*curve)
     if v >= xs[-1]: return ys[-1]
     for (x0, y0), (x1, y1) in zip(curve, curve[1:]):
@@ -4557,11 +6737,11 @@ def _decimate(pcm, d):
 SPU_PITCH_CAP = 3.97              # highest SPU pitch the converter lets a note ask for (the SPU clips at 4.0; margin)
 
 @_memo
-def build_music_bank(sat_name, tpl_n=0x2A, sfx_tpl_n=0x29, seq_song=None, tune=None, cal_keys=False, psx_sfx=False):
+def build_music_bank(sat_name, tpl_n=0x2A, sfx_tpl_n=0x29, seq_song=None, tune=None, cal_keys=False, psx_sfx=False, sfx_pac=None):
     """New PSX music bank (PBGM47 from WOOD2, later PBGM49 from CUT2) converted from a whole Saturn sound bank:
       - SEQ: song 0 -> Sony SEQ (sega_to_sony_seq; channels and program numbers unchanged).
-      - VAB: Saturn voice v (music, 1..15) -> program v, one tone per TON layer (key range, base note + fine -> centre +
-        shift, pitch-bend range from the voice header, TL + DISDL -> volume normalised to 127 for the loudest layer,
+      - VAB: Saturn voice v (music, 1..15) -> program v, one tone per TON layer (key range, base note + fine -> center +
+        shift, pitch-bend range from the voice header, TL + DISDL -> volume normalized to 127 for the loudest layer,
         DIPAN -> pan, EG -> ADSR (scsp_to_spu_adsr at the voice's median key), loops resampled so their length is a
         multiple of 28 (vag_encode_loop)); program 0 = Capcom's dummy; voice 0 (one-shot sounds) -> program 16 like
         build_boss_intro_bank (tone k -> key 60 + k, muted level-0 layers left out).
@@ -4569,7 +6749,8 @@ def build_music_bank(sat_name, tpl_n=0x2A, sfx_tpl_n=0x29, seq_song=None, tune=N
       psx_sfx: keep the PSX's own stage sounds instead (a bank that replaces an existing PSX song, ST03A for PBGM05):
         program 16 = that PBGM's program 16 (tones and ADPCM copied) and its sound-ID table as it is; a music voice 16
         then goes to program 17. Stage sounds the PBGM keeps on other programs (17, or a music program such as LABO's 6)
-        are copied to programs after the music's, and their ID entries point there.
+        are copied to programs after the music's, and their ID entries point there. sfx_pac ({chunk type: bytes}): that
+        bank instead of the disc's PBGM (music 0x46 / 0x48, which have no PSX file).
     Program/tone attribute filler bytes are copied from Capcom's PBGM2A (tpl_n). Returns (pac bytes, info)."""
     import math, statistics
     bank = sat_sound_bank(sat_name)['bank']
@@ -4787,7 +6968,7 @@ def build_music_bank(sat_name, tpl_n=0x2A, sfx_tpl_n=0x29, seq_song=None, tune=N
                 a1 = (a1 & 0x7F00) | 0x00FF; a2 = 0xC000 | (sr << 6) | 0x20 | (a2 & 0x1F)   # keeps the attack
             if v in tune.get('release_rate', {}): a2 = (a2 & ~0x1F) | tune['release_rate'][v]   # measured note-end fade
             # adsr {(voice, lo key): (adsr1, adsr2)}: a whole envelope for one layer / drum key, fitted by simulating the
-            # SPU envelope against the Saturn's recorded one (mm8dev.py cal_fit_envelopes; the fast decays of the noise
+            # SPU envelope against the Saturn's recorded one (the archived lab's cal_fit_envelopes, mm8lab.py; the fast decays of the noise
             # hi-hats end 2-10 dB off and too early with the rate model)
             if (v, L['lo']) in tune.get('adsr', {}): a1, a2 = tune['adsr'][(v, L['lo'])]
             tn = bytearray(empty_tone)
@@ -4821,7 +7002,7 @@ def build_music_bank(sat_name, tpl_n=0x2A, sfx_tpl_n=0x29, seq_song=None, tune=N
     hdr0, raws0 = voices[0]
     tone_of = {}
     if psx_sfx:
-        own = psx_pbgm(bank - 1); ov = vab_split(own[4], own[0x201]); new_vi = {}
+        own = sfx_pac if sfx_pac is not None else psx_pbgm(bank - 1); ov = vab_split(own[4], own[0x201]); new_vi = {}
         for k in range(ov['progs'][16][0]):
             tn = bytearray(ov['tones'][16][k]); vi = struct.unpack('<h', tn[22:24])[0]
             if vi not in new_vi: vags.append(ov['vags'][vi - 1]); new_vi[vi] = len(vags)
@@ -4922,14 +7103,33 @@ def build_music_bank(sat_name, tpl_n=0x2A, sfx_tpl_n=0x29, seq_song=None, tune=N
             for tn in tones[q]: tn[20:22] = struct.pack('<h', q)
             chan_prog[(c, v)] = q
     info['chan_prog'] = chan_prog
+    # ---- cc10_pan (tune): the Saturn driver's CC 10 replaces the voice's own pan, while libsnd combines a tone's pan
+    # with the channel's CC 10; the tones of every program a CC 10 channel plays are centered, so the channel pan alone
+    # places them (a program also played on a channel without CC 10 needs that channel's copy first: chan_prog)
+    if tune.get('cc10_pan'):
+        c10 = {e[2] for e in Bs['ev'] if e[1] == 'cc' and e[3] == 10}
+        use = collections.defaultdict(set)
+        for ch, ns in by_ch.items():
+            for a_, b_, v in ns:
+                if v in keys_of and v != 0: use[chan_prog.get((ch, v), pv_of(v))].add(ch in c10)
+        centered = []
+        for q, hc in sorted(use.items()):
+            if True not in hc: continue
+            assert hc == {True}, ('cc10_pan: program also on a channel without CC 10', q)
+            assert q not in pan_route, ('cc10_pan on a pan-routed program', q)
+            if any(tones[q][n][3] != 64 for n in range(progs[q][0])):
+                for n in range(progs[q][0]): tones[q][n][3] = 64
+                centered.append(q)
+        info['cc10_pan'] = centered
     vel_db = tune.get('vel_db', {'melodic': SAT_VEL_DB}); k7 = tune.get('cc7_db_per_step', SAT_CC7_DB_PER_STEP)
     vel_map = lambda p, vel: _libsnd_level(_interp_db(vel_db.get(alias.get(p, p)) or vel_db.get('drum' if alias.get(p, p) in drums else 'melodic', vel_db.get('melodic', SAT_VEL_DB)), vel))   # a voice's own curve first
-    cc7_map = lambda c: _libsnd_level(-k7 * (127 - c))
+    cc7_map = lambda c, db=0.0: _libsnd_level(-k7 * (127 - c) + db)
     pm = {**({0: 16} if cal_keys else {}), **({16: 17} if 16 in keys_of else {})}
     seq, sinfo = sega_to_sony_seq(seq_song or song, cc7_map=cc7_map, vel_map=vel_map, tempo_scale=tune.get('tempo_factor', 1.0),
                                   prog_map=pm or None, lfo=lfo or None, res_scale=tune.get('seq_res_scale', 1),
                                   gate_frames=tune.get('gate_frames'), time_scale=tune.get('time_scale', 1.0), gate_add=tune.get('gate_add', 0.0),
                                   keyoff_clamp=tune.get('keyoff_clamp', False), cc7_mid=tune.get('cc7_mid'), chan_prog=chan_prog or None,
+                                  keyoff_join=tune.get('keyoff_join', False), chan_db=tune.get('chan_gain_db'),
                                   lfo_level=lambda c, db: _libsnd_level(-k7 * (127 - c) + db), pan_route=pan_route or None,
                                   cc10_map=(lambda p, c: max(0, min(127, round(_interp_db(tune['cc10_map'][alias.get(p, p)], c))))
                                             if alias.get(p, p) in tune['cc10_map'] else c) if tune.get('cc10_map') else None,
@@ -4951,7 +7151,7 @@ def build_music_bank(sat_name, tpl_n=0x2A, sfx_tpl_n=0x29, seq_song=None, tune=N
         (p, progs[p][0]) for p in range(NP) if progs[p][0] and progs[p][1]))
     room = SPU_MUSIC_BODY_MAX_LOW if tune.get('spu_low') else SPU_MUSIC_BODY_MAX   # spu_low: the bank needs patch_music_spu_low
     if len(body) > room and tune.get('loop_repeats', 0) != 1:     # repeated loops don't fit: store them once
-        return build_music_bank(sat_name, tpl_n, sfx_tpl_n, seq_song, dict(tune, loop_repeats=1), cal_keys, psx_sfx)
+        return build_music_bank(sat_name, tpl_n, sfx_tpl_n, seq_song, dict(tune, loop_repeats=1), cal_keys, psx_sfx, sfx_pac)
     return pac, info
 
 
@@ -4966,6 +7166,7 @@ PSX_SND_MISMATCH_ORIG_FP = '32dce18ae906'       # fingerprint of: bne s6, v1, 0x
 PSX_SND_MISMATCH_TO = 0x800FD0CC                 # new branch target (the epilogue)
 
 def patch_sound_guard(disc):
+    """Patch the executable's sound-bank mismatch check to branch to its alternate target."""
     old = disc.exe_words(PSX_SND_MISMATCH, 1)[0]
     assert fp(old) == PSX_SND_MISMATCH_ORIG_FP
     disc.exe_write_words(PSX_SND_MISMATCH, [old & 0xFFFF0000 | (PSX_SND_MISMATCH_TO - PSX_SND_MISMATCH - 4) >> 2 & 0xFFFF])
@@ -4976,7 +7177,7 @@ def patch_sound_guard(disc):
 # song be cut at any moment) the voice can keep NON set. Every later note on that voice then plays white noise instead
 # of its sample: a hiss in all music, on every screen, until power-off. Fix: play_bgm's "release the stage sounds"
 # step 0x800FD240 (called by both play_bgm entries, and by the bonus overlay's bank loader, right after the sequence is
-# closed) is rewritten in the same space with the same behaviour plus a final NON = 0. Its constants (voice range,
+# closed) is rewritten in the same space with the same behavior plus a final NON = 0. Its constants (voice range,
 # table addresses, ID threshold, the wait call) are read from the original words.
 PSX_SE_RELEASE = 0x800FD240
 PSX_SE_RELEASE_WORDS = 33                        # the function through its return's delay slot
@@ -4984,6 +7185,7 @@ PSX_SE_RELEASE_FP = '62cd8d1db91a'               # fingerprint of those words on
 SPU_NON = 0x1F801D94                             # SPU noise-enable, voices 0-15 (+2: voices 16-23)
 
 def patch_music_noise_off(disc):
+    """Patch the sound-effect voice release code so music voices are not left with noise enabled."""
     w = disc.exe_words(PSX_SE_RELEASE, PSX_SE_RELEASE_WORDS)
     assert fp(w) == PSX_SE_RELEASE_FP, ('unexpected 0x800FD240', fp(w))
     sx = lambda x: x - 0x10000 if x & 0x8000 else x
@@ -5121,8 +7323,8 @@ def patch_music_seq_room(disc):
     return dict(pcommon_hdr=new, pcommon_hdr_old=old, seq_room=new - PSX_SEQ_BUF)
 
 def patch_m8_tengu_bank(disc, lba):
-    """Write the converted Saturn Tengu Man bank into the free sectors at `lba` (no file-table entry of its own: the
-    switch rewrites entry PSX_TENGU_FILE at run time)."""
+    """Write the converted Saturn Tengu Man bank into the free sectors at `lba` (no file-table entry of its own: item 11's
+    mus_apply rewrites entry PSX_TENGU_FILE at run time, as it does every music entry)."""
     bank, binfo = m8t_tengu_bank()
     return dict(tengu_lba=lba, tengu_size=len(bank), tengu_sectors=place_file(disc, lba, bank),
                 **{'tengu_bank_' + k: v for k, v in binfo.items() if k not in ('layers', 'sfx')})
@@ -5166,32 +7368,766 @@ TEXT_FONT = {
  '^': '..#..|.#.#.|#...#|.....|.....|.....|.....', '_': '.....|.....|.....|.....|.....|.....|#####',
 }
 
-# ----------------------------------------------------------------- M8t4: Tengu Man music toggle on the stage select
+# ----------------------------------------------------------------- README item 11: the boot screen's pictures
+# Design: 03 §Open plans item 11 "Boot screen design"; the game sources: 02e §Boot screen design. Everything is read
+# from the user's discs and packed into one file in the free sectors (the boot data), which the boot screen reads once
+# per power-on (through a virtual file entry in DEMO.BIN's tail) to BOOT_BUF and uploads to VRAM. Pictures:
+#  - the stage select's ray layer: SELECT.PAC screens 2 and 3 side by side (palette 0x40), its floor and the platform's
+#    corner replaced by the point reflection through (159, 120) of the rays; its palette cycle = SELECT.PAC chunk 0xB
+#    (14 frames of palette 0x40, one every 3 frames);
+#  - OPTION MODE's fonts: LABO.PAC chunk 0x102's font page (both fonts in one 4-bpp page, picked by the CLUT:
+#    palette 48 white, palette 50 the highlighted orange), drawn with the game's 16 x 16 cells and spacing;
+#  - the arrows (5 x 9, drawn for this tool) in the font's orange.
+BOOT_BUF = 0x80080000                  # RAM the boot data is read to: zero and unused until the intro movie (02e)
+BOOT_BUF_END = 0x800C0000
+BOOT_VRAM = dict(rays=(640, 256), box=(960, 280), font=(960, 256), clut=640, clut_y=496,
+                 title=(768, 256), pv=((768, 272), (832, 256)),   # the title and the window
+                 pic=((768, 398), (868, 256)),   # the window's picture of the highlighted row (one at a time): ENEMY
+                                       # LAYOUT's as left and right halves (15 bpp), MUSIC's CD in the left (8 bpp)
+                 cd_clut=(640, 508),   # the CD's CLUTs (top half, bottom half), rewritten every step (below every picture)
+                 help_text=((896, 458), (934, 366)), help=((896, 366), (896, 412)), help_split=152, help_clut=(832, 500), help_text_clut=(848, 500))   # the help texts (2 x 21 rows), the help
+                                       # box's picture and CLUT (BOOT_FRAME), the help text's CLUT
+BOOT_AT = dict(box=(11, 39), rows=(86, 118), caption=9, center=88, gap=4,
+               press=(85, 222), pv=(167, 41), help=(12, 172, 295, 44), help_text=(21, 182))   # screen positions (03, the CUSTOMIZE MODE layout): each row = a
+                                       # small-font caption (its top `caption` px above the value's) over the value;
+                                       # captions and values centered on x `center` (the box's middle); the frame 5 px from
+                                       # PLAYSTATION's arrows on both sides; 12 px between a value and the next caption;
+                                       # the box's and the window's outer edges 10 px from the screen's sides and from each
+                                       # other, both 126 px tall and centered on y 120 (the box image has one empty column
+                                       # and two empty rows on each side)
+BOOT_BOX = (154, 130, 32, 5, 10, 66)   # size; the frame's ends (32 px), middle pieces (5 x 16 + one of 10), middle side 66
+BOOT_PV_CORNERS = dict(pal=('PLAYER', 2, 0), index=11, map={7: 1.25, 11: 1.0, 12: 0.6})   # the window's corner
+                                       # blocks (its three blue shades, only there): Mega Man's helmet red (PLAYER.PAC
+                                       # chunk 2 palette 0, its one red entry) as the middle shade, the light and dark
+                                       # shades that red scaled per 5-bit channel
+BOOT_BOX_DRAW_H = 130                  # the selection box as drawn: its ends and its middle band (period 16) repeated from
+                                       # the stored image (any height from 64); visible y 41-166, as tall as the window
+                                       # beside it (10 px under the title), the rows centered in it; the help box under
+                                       # both, as wide as the two together (x 12-306, y 172-215, 5 px under them, three
+                                       # lines tall)
+BOOT_HELP = dict(margin=2, w=277, line=8, rows=3, pal=('STAGE00', 9, 13), side=2,
+                 text=(('GLOBAL SETTING FOR MUSIC.', 'CAN BE OVERRIDDEN PER STAGE.'),
+                       ('CHOOSE BETWEEN CONSOLE-SPECIFIC', 'ENEMY COUNT AND PLACEMENTS.', 'CUT + WOOD MAN ARE PRESENT IN BOTH.')))
+                                       # each row's help text in the game's dialogue font (COMNCHAR.PAC chunk 0x101 page 2,
+                                       # 8 x 8 cells, 32 a row: BOOT_HELP_CELLS), drawn as the dialogue draws it: an 8-px
+                                       # step, lines `line` px apart, the font's own shading, no shadow; `rows` lines centered
+                                       # by their ink in w px, a text of fewer lines centered in the box's `rows` (inside the help box, `margin` px off its edges; at most 34
+                                       # characters a line, 35 with narrow ones), each line at least `side` px from the black opening's left and
+                                       # right edges (the picture is stored and drawn as 256 px + the rest: one texture
+                                       # page holds 256 px); palette `pal`: a gray ramp, light where the dialogue's own (palette 12, dark
+                                       # on its white bubble) is dark, for light text on black
+BOOT_HELP_CELLS = ('ABCDEFGHIJKLMNOPQRSTUVWXYZ\0\0\0?!,abcdefghijklmnopqrstuvwxyz\0+- .\0'
+                   "01234'" + '\0' * 26)       # the font's first three rows (symbols not used here: NUL placeholders)
+BOOT_FRAME = dict(sprite=('SELECT', 11, 30, 12), cols=(18, 20, 18), rows=(16, 20, 16), at=(11, 171), size=(297, 46),
+                  fill=(8, 8))         # both boxes' frame: the stage select's blue portrait frame (SELECT.PAC sprite set 11
+                                       # frame 30, palette add 12), its corners and end clamps kept (cols / rows: kept
+                                       # first, the one repeated, kept last), black inside; the help box's picture `size`
+                                       # at `at` (the frame's 1-px margin outside the visible box), its opening from `fill`
+BOOT_ARROW = ('....#', '...##', '..###', '.####', '#####', '.####', '..###', '...##', '....#')
+BOOT_FONT_PAGE, BOOT_FONT_ROWS = 2, (160, 256)    # chunk 0x102 page with the fonts; rows holding both fonts
+BOOT_FONT_PAL = (48, 50)               # LABO.PAC palettes: white, highlighted
+BOOT_BIG = dict(**{c: (16 * k, 160) for k, c in enumerate('ABCDEFGH')}, **{c: (16 * k, 176) for k, c in enumerate('QRSTUVWX')},
+                **{c: (128 + 16 * k, 192) for k, c in enumerate('IJKLMNOP')}, Y=(128, 208), Z=(144, 208))
+BOOT_SMALL = dict(**{c: (64 + 16 * k, 208) for k, c in enumerate('ABCD')}, **{c: (16 * k, 224) for k, c in enumerate('EFGHIJKLMNOPQRST')},
+                  **{c: (16 * k, 240) for k, c in enumerate('UVWXYZ')})
+BOOT_TEXT = ('MUSIC', 'PLAYSTATION', 'SATURN', 'PRESS START TO EXIT', 'ENEMY LAYOUT')
+BOOT_TITLE = dict(text='CUSTOMIZE MODE', page=3, pal=49, gap=2, word=12, y=16)   # OPTION MODE's heading font (LABO.PAC
+                                       # chunk 0x102 page 3, A-Z in 16 x 16 cells, rows 0-1) in its red palette; letters
+                                       # placed by their ink, `gap` px apart and `word` px between the words (as the
+                                       # Bonus Mode titles: BONUS MODE 2 / 12, SOUND TEST and VOICE TEST 1.8 / 11-12);
+                                       # centered on the screen, cell top at y
+BOOT_PV = dict(set=0, frame=7, tile=448, pal=48, size=(142, 126), ends=24, side=16, strip=8, gap_col=24, hole=(27, 8),
+               rep_row=30, keep=25)    # the stage select's window: SELECT.PAC sprite set 0 frame 7 (its tiles 448 on in
+                                       # chunk 0x102, palettes 48 + the piece's add: 50 frame, 51 sprocket strips; matched to
+                                       # the stage select's frame buffer), stretched to `size`: the ends of the sprocket
+                                       # strips and the side pieces kept, the strips refilled with the game's 8-px holes
+                                       # and gaps (centered), row rep_row of the sides repeated; inside opaque black.
+                                       # Its 2-px dark outline on the left and right lies outside the visible frame
+                                       # (x 172-309 on screen, the outline 170-311)
+BOOT_RAY_SCREENS, BOOT_RAY_PAL = (2, 3), 0x40
+BOOT_VER = dict(right=304, top=224, u=32)   # the version stamp: its right end and top row on screen (level with PRESS
+                                            # START's last row, 16 px in), its u on the font's texture page
+BOOT_VER_FONT = {'0': '###|#.#|#.#|#.#|###', '1': '.#.|##.|.#.|.#.|###', '2': '###|..#|###|#..|###',
+                 '3': '###|..#|.##|..#|###', '4': '#.#|#.#|###|..#|..#', '5': '###|#..|###|..#|###',
+                 '6': '###|#..|###|#.#|###', '7': '###|..#|..#|.#.|.#.', '8': '###|#.#|###|#.#|###',
+                 '9': '###|#.#|###|..#|###', 'v': '...|...|#.#|#.#|.#.', '.': '.|.|.|.|#'}   # drawn for this tool (5 rows)
+
+def _boot_frame(ch, s, f):
+    """Pieces (tile, flags, x, y) of sprite set s frame f of a front-end PAC (chunks 5-7) and the set's palette."""
+    ft = struct.unpack_from('<I', ch[6], 4 * s)[0]; base = struct.unpack_from('<H', ch[7], 2 * s)[0]
+    n, off = struct.unpack_from('<2H', ch[5], ft + 4 * f)
+    return [((ch[5][o] | (ch[5][o + 1] & 3) << 8) + base, ch[5][o + 1], struct.unpack_from('b', ch[5], o + 2)[0],
+             struct.unpack_from('b', ch[5], o + 3)[0]) for o in (ft + off + 4 * k for k in range(n))], ch[8][s]
+
+def _boot_tile(ch, t):
+    """16 x 16 index array of sprite tile t (VRAM pages 5-7 = chunk 0x100, 8-12 = 0x102, 21-23 = 0x101)."""
+    import numpy as np
+    for c_, p_ in ((0x100, 5), (0x102, 8), (0x101, 21)):
+        if c_ in ch and p_ * 256 <= t < p_ * 256 + len(ch[c_]) // 128:
+            px = np.frombuffer(psx_tile(ch[c_], t - p_ * 256), np.uint8)
+            i = np.empty(256, np.uint8); i[0::2] = px & 15; i[1::2] = px >> 4; return i.reshape(16, 16)
+    raise KeyError(t)
+
+def _boot_slice(src, w, h, cols, rows):
+    """Stretch src: cols / rows = (kept first, the one repeated, kept last)."""
+    import numpy as np
+    def idx(n, total, spec):
+        a, r, b = spec; assert n - a - b >= 0, (n, spec)
+        return list(range(a)) + [r] * (n - a - b) + list(range(total - b, total))
+    return src[np.ix_(idx(h, src.shape[0], rows), idx(w, src.shape[1], cols))]
+
+def _boot_sprite_src(pac, st, fr, add):
+    """A front-end sprite frame as 4-bpp indices drawn the way the game's quads draw it (first piece on top; an unflipped
+    axis covers min(16, 255 - u / v) texels, a flipped one all 16), and its one palette (16 colors)."""
+    import numpy as np
+    ch = pac_chunks('psx', pac); ps, pal = _boot_frame(ch, st, fr)
+    bx, by = min(p[2] for p in ps), min(p[3] for p in ps)
+    src = np.zeros((max(p[3] for p in ps) + 16 - by, max(p[2] for p in ps) + 16 - bx), np.uint8); pals = set()
+    for t, fl, px, py in reversed(ps):
+        g = _boot_tile(ch, t); u, v = (t & 15) * 16, (t >> 4 & 15) * 16
+        g = g[:, ::-1] if fl & 0x40 else g[:, :min(16, 255 - u)]
+        g = g[::-1] if fl & 0x80 else g[:min(16, 255 - v)]
+        m = g != 0; src[py - by:py - by + g.shape[0], px - bx:px - bx + g.shape[1]][m] = g[m]; pals.add(pal + add + (fl >> 3 & 7))
+    assert len(pals) == 1
+    return src, [int(c) for c in np.frombuffer(ch[9], '<u2').reshape(-1, 16)[pals.pop()]]
+
+def boot_help_box():
+    """The help box in BOOT_FRAME: (4-bpp indices, 16 colors, screen x, y); index 0 transparent, the opening black."""
+    S = BOOT_FRAME; src, cl = _boot_sprite_src(*S['sprite'])
+    W, H = S['size']; out = _boot_slice(src, W, H, S['cols'], S['rows'])
+    free = [i for i in range(1, 16) if i not in set(out.flatten())]; cl[free[0]] = 0x8000   # the opening: opaque black
+    f = S['fill']; o = out[f[1]:H - f[1], f[0]:W - f[0]]; o[o == 0] = free[0]
+    return out, cl, S['at'][0], S['at'][1]
+
+def _boot_help_c():
+    """b_draw's lines for the help box (after the help text's sprite): its picture, then the page of both."""
+    V = BOOT_VRAM; tp = f"  b_mode(TP({V['help_text'][0][0]}, {V['help_text'][0][1]}, 0, 0));\n"
+    hb, _, sx, sy = boot_help_box(); cx, cy = V['help_clut']; k = V['help_split']; out = ''
+    for (hx, hy), x0, w in zip(V['help'], (0, k), (k, hb.shape[1] - k)):      # its two halves, one sprite each
+        assert all(hx // 64 == tx_ // 64 and hy // 256 == ty_ // 256 for tx_, ty_ in V['help_text'])   # one texture page for all
+        out += f"  b_sprt({sx + x0}, {sy}, {(hx & 63) * 4}, {hy & 255}, {w}, {hb.shape[0]}, CLUT({cx}, {cy}));\n"
+    return out + tp
+
+def boot_rays():
+    """The stage select's ray layer (palette indices, 320 x 240) and its palette frames (14 x 16 colors)."""
+    import numpy as np
+    ch = pac_chunks('psx', 'SELECT'); out = np.zeros((256, 512), np.uint8)
+    for k, sn in enumerate(BOOT_RAY_SCREENS):
+        for e, ent in enumerate(struct.unpack_from('<256H', ch[3], sn * 512)):
+            b = ent & 0xFFF; by, bx = divmod(e, 16); t = struct.unpack_from('<H', ch[4], b * 4)[0]
+            assert ch[4][b * 4 + 2] & 0x3F == BOOT_RAY_PAL - 0x40
+            px = np.frombuffer(psx_tile(ch[0x103], t), np.uint8); i = np.empty(256, np.uint8); i[0::2] = px & 15; i[1::2] = px >> 4
+            out[by * 16:by * 16 + 16, k * 256 + bx * 16:k * 256 + bx * 16 + 16] = i.reshape(16, 16)
+    img = out[:240, :320].copy(); ys, xs = np.mgrid[0:240, 0:320]
+    m = (ys >= 176) | ((xs >= 256) & (ys >= 145))           # the floor grid and the platform's corner
+    img[m] = img[240 - ys[m], 318 - xs[m]]
+    fr = np.frombuffer(ch[0xB], '<u2').reshape(-1, 16)
+    assert fr.shape == (14, 16) and (fr[0][1:] == np.frombuffer(ch[9], '<u2').reshape(-1, 16)[BOOT_RAY_PAL][1:]).sum() >= 14
+    return img, fr
+
+def boot_layout(text, big=True):
+    """[(dx, u, v)] of the font's 16 x 16 cells for `text`, the game's spacing (OPTION MODE: 9 px, an I 2 px closer to
+    the letter before and the next letter 1 px closer; a space 8; the small font 8 px)."""
+    out, x, prev = [], 0, None
+    for c in text:
+        if c == ' ': x += 8; prev = None; continue
+        if big and c == 'I' and prev is not None: x -= 2
+        if big and prev == 'I': x -= 1
+        u, v = (BOOT_BIG if big else BOOT_SMALL)[c]; out.append((x, u, v)); x += 9 if big else 8; prev = c
+    return out
+
+def _boot_ink(ch, cells, big=True):
+    """(first column, last column + 1, first row, last row + 1) of the text's visible pixels (cell coordinates)."""
+    import numpy as np
+    pg = _boot_page(ch); c = np.frombuffer(ch[9], '<u2').reshape(-1, 16)[BOOT_FONT_PAL[0]]
+    W = max(dx for dx, u, v in cells) + 16; img = np.zeros((16, W), bool)
+    for dx, u, v in cells:
+        t = pg[v:v + 16, u:u + 16]; img[:, dx:dx + 16] |= (t != 0) & (c[t] != 0)
+    ys, xs = np.nonzero(img); return int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
+
+def _boot_page(ch):
+    """Unpack the boot font page of a graphics chunk into a 256x256 array of 4-bit pixels."""
+    import numpy as np
+    a = np.frombuffer(ch[0x102][BOOT_FONT_PAGE * 32768:(BOOT_FONT_PAGE + 1) * 32768], np.uint8).reshape(256, 128)
+    i = np.empty((256, 256), np.uint8); i[:, 0::2] = a & 15; i[:, 1::2] = a >> 4; return i
+
+@_memo
+def boot_title():
+    """CUSTOMIZE MODE in OPTION MODE's heading font: (16 x width palette indices, width), cropped to its ink."""
+    import numpy as np
+    B = BOOT_TITLE; ch = pac_chunks('psx', 'LABO')
+    a = np.frombuffer(ch[0x102][B['page'] * 32768:(B['page'] + 1) * 32768], np.uint8).reshape(256, 128)
+    pg = np.empty((256, 256), np.uint8); pg[:, 0::2] = a & 15; pg[:, 1::2] = a >> 4
+    out = np.zeros((16, 16 * len(B['text']) + 16), np.uint8); x = 16; gap = B['gap']   # x: the next ink column (cropped below)
+    for c in B['text']:
+        if c == ' ': x += B['word'] - B['gap']; continue
+        r, k = divmod(ord(c) - 65, 16); g = pg[16 * r:16 * r + 16, 16 * k:16 * k + 16]; m = g != 0
+        xs = np.nonzero(m.any(0))[0]; l_, r_ = int(xs.min()), int(xs.max())
+        out[:, x - l_:x - l_ + 16][m] = g[m]; x += r_ - l_ + 1 + gap
+    xs = np.nonzero(out.any(0))[0]; out = out[:, xs.min():xs.max() + 1]
+    return out, out.shape[1]
+
+@_memo
+def boot_pv():
+    """The stage select's window stretched to BOOT_PV['size']: (palette-50 indices, palette-51 indices, inner rect
+    (x, y, w, h) to fill black)."""
+    import numpy as np
+    P = BOOT_PV; ch = pac_chunks('psx', 'SELECT')
+    def tile(t):
+        px = np.frombuffer(psx_tile(ch[0x102], t + P['tile']), np.uint8)
+        i = np.empty(256, np.uint8); i[0::2] = px & 15; i[1::2] = px >> 4; return i.reshape(16, 16)
+    ps, _ = _boot_frame(ch, P['set'], P['frame'])
+    x0, y0 = min(p[2] for p in ps), min(p[3] for p in ps)
+    w, h = max(p[2] for p in ps) + 16 - x0, max(p[3] for p in ps) + 16 - y0
+    src = np.zeros((h, w), np.uint8)                            # code = palette add * 16 + index
+    for t, fl, px, py in ps:                                    # later pieces on top (the corners over the strips)
+        g = tile(t)
+        if fl & 0x40: g = g[:, ::-1]
+        if fl & 0x80: g = g[::-1]
+        m = g != 0; src[py - y0:py - y0 + 16, px - x0:px - x0 + 16][m] = ((fl >> 3 & 7) * 16 + g)[m]
+    ys, xs = np.nonzero(src); src = src[ys.min():ys.max() + 1, xs.min():xs.max() + 1]; h0, w0 = src.shape
+    PW, PH = P['size']; E, S, T_, K = P['ends'], P['side'], P['strip'], P['keep']
+    mid = PW - 2 * E; n = (mid + 8) // 16; e = (mid - (16 * n - 8)) // 2
+    def hmap(x):
+        if x < E: return x
+        if x >= PW - E: return x - (PW - w0)
+        k = x - E - e
+        if k < 0 or k >= 16 * n - 8 or k % 16 >= 8: return P['gap_col']
+        return P['hole'][0] + k % 16
+    def vmap(y):
+        if y < K: return y
+        if y >= PH - K: return y - (PH - h0)
+        return P['rep_row']
+    out = np.zeros((PH, PW), np.uint8)
+    for y in range(PH):
+        for x in range(PW):
+            if y < T_: out[y, x] = src[y, hmap(x)]
+            elif y >= PH - T_: out[y, x] = src[y - (PH - h0), hmap(x)]
+            elif x < S: out[y, x] = src[vmap(y), x]
+            elif x >= PW - S: out[y, x] = src[vmap(y), x - (PW - w0)]
+    add = out >> 4; idx = out & 15
+    pa = np.where(add == 2, idx, 0).astype(np.uint8); pb = np.where(add == 3, idx, 0).astype(np.uint8)
+    assert set(add.ravel().tolist()) <= {0, 2, 3}, 'window palettes'   # no np.unique: it imports numpy.ma, not in the bundle
+    return pa, pb, (S, T_, PW - 2 * S, PH - 2 * T_)
+
+def _boot_4bpp(idx, hw):
+    """Rows of palette indices -> u16 list of a 4-bpp VRAM image `hw` halfwords wide."""
+    out = []
+    for row in idx:
+        r = [int(v) for v in row] + [0] * (4 * hw - len(row))
+        out += [r[k] | r[k + 1] << 4 | r[k + 2] << 8 | r[k + 3] << 12 for k in range(0, 4 * hw, 4)]
+    return out
+
+# ----------------------------------------------------------------- README item 13: the ENEMY LAYOUT window's pictures
+ENE_PIC = dict(stage=5, file='STAGE05B', cam=(0xC98, 0x1400), crop=(11, 13, 166), size=110,
+               pal_section=3, pal_steps=(1, 7, 4, 4), pal_left=(2, 0, 1),
+               sprites={(2, 0x32, None): (98, 12), (2, 0x22, 0): (39, 12), (3, 0x1A, None): (145, 5)},
+               bats=((39, 2, 35, 123), (39, 2, 78, 118), (39, 1, 125, 100)), bat=(2, 0x22, 1),
+               player=(28, 160, 137, 0))     # Mega Man: set-0 frame (his idle), screen position, PLAYER.PAC palette
+# The scene (03 §Open plans "13 – ENEMIES row"): STAGE05B (Sword Man, second half) with the camera at `cam`, the room
+# past the Flash Bomb block and two ladders up; layers 1 then 0 from the stage's chunks (screens past the B file's own
+# are the A file's, left in the screen buffer by the first half), layer-0 entries with flag 2 added to what is behind
+# them where the color's STP bit is set (the lamps' glow), the palette animation of script section `pal_section` at
+# the given steps with `pal_left` (section, channel, step) left over from the first half; the objects of the disc's
+# placement list inside the view drawn at their records with `sprites` (pool, type, variant) -> (set, frame), the
+# flying bats (`bat` records) at the screen spots `bats` (set, frame, x, y); then the square `crop` (x, y, side) of
+# Mega Man (`player`: set 0's frame, as the game draws him: the frame's cel, read through the EXE's cel tables from
+# PLAYER.PAC's cel pool, put on the tiles from set 0's base tile on in strips of up to 16 tiles, 16 lines each), in
+# front; then the square `crop` (x, y, side) of the 320 x 240 frame shrunk to `size` with a Lanczos-3 filter in integer
+# arithmetic (the same bytes on every system).
+ENE_PLAYER_PAL = 0x7F                  # a palette slot the scene does not use, for Mega Man's colors
+ENE_CELS, ENE_FRAME_CELS = 0x8013A3F4, 0x8013A428   # u32 per cel table -> cel words (tiles << 24 | pool offset) / cel per frame
+
+def _pal5(raw):
+    """Decode raw 16-bit palette words into per-color 5-5-5-1 components, 16 colors per row."""
+    import numpy as np
+    v = np.frombuffer(raw, '<u2').astype(np.int64)
+    return np.stack([v & 31, v >> 5 & 31, v >> 10 & 31, v >> 15 & 1], -1).reshape(-1, 16, 4)
+
+
+ENE_PAL_TAB = 0x8013DFE8                # u32 per stage -> per section -> 4 palette-animation script pointers
+
+def _palette_scripts(stage):
+    """{section: [script entries (dest, frame, palettes, hold) per channel]} of a stage (the EXE's table)."""
+    ex = Psx().exe; u32 = ex.u32; tab = ENE_PAL_TAB
+    tabs = [u32(tab + 4 * s) for s in range(14)]
+    t = tabs[stage]; nxt = min([x for x in tabs if x > t] or [t + 4]); out = {}
+    for sec in range((nxt - t) // 4):
+        chans = []
+        for k in range(4):
+            a = u32(u32(t + 4 * sec) + 4 * k); ents = []
+            while True:
+                e = bytes(ex.d[a - ex.b:a - ex.b + 4]); a += 4
+                if e[0] == 0xFF: break
+                ents.append(tuple(e))
+            chans.append(ents)
+        out[sec] = chans
+    return out
+
+def _layer(ch, g, X0, Y0, W, H):
+    """(palette, index, flags) per pixel of layer g's grid over the rectangle."""
+    import numpy as np
+    grid, scr, blk, til = ch[g], ch[3], ch[4], ch[0x103]
+    pal = np.zeros((H, W), np.int64); idx = np.zeros((H, W), np.int64); fl = np.zeros((H, W), np.int64)
+    for py in range(Y0 // 16 * 16, Y0 + H, 16):
+        for px in range(X0 // 16 * 16, X0 + W, 16):
+            sn = grid[(py >> 8) * 32 + (px >> 8)]
+            if not sn: continue
+            k = ((py & 255) >> 4) * 16 + ((px & 255) >> 4)
+            ent = struct.unpack_from('<H', scr, sn * 512 + k * 2)[0]; b = ent & 0xFFF
+            p = np.frombuffer(psx_tile(til, struct.unpack_from('<H', blk, b * 4)[0]), np.uint8)
+            t = np.empty(256, np.int64); t[0::2] = p & 15; t[1::2] = p >> 4; t = t.reshape(16, 16)
+            y0, x0 = py - Y0, px - X0; ys = slice(max(0, y0), min(H, y0 + 16)); xs = slice(max(0, x0), min(W, x0 + 16))
+            idx[ys, xs] = t[ys.start - y0:ys.stop - y0, xs.start - x0:xs.stop - x0]
+            pal[ys, xs] = (blk[b * 4 + 2] & 0x3F) + 0x40; fl[ys, xs] = ent >> 12
+    return pal, idx, fl
+
+def _ene_tile(ch, t):
+    """16 x 16 index array of sprite tile t (VRAM pages 8-15 = a stage's chunk 0x102)."""
+    import numpy as np
+    assert 8 * 256 <= t < 8 * 256 + len(ch[0x102]) // 128, 'sprite tile outside the stage chunk'
+    px = np.frombuffer(psx_tile(ch[0x102], t - 8 * 256), np.uint8)
+    i = np.empty(256, np.int64); i[0::2] = px & 15; i[1::2] = px >> 4; return i.reshape(16, 16)
+
+def ene_scene(sat):
+    """The 320 x 240 frame (5-bit RGB, int array (240, 320, 3)) with the Saturn's (sat) or the PSX's enemies."""
+    import numpy as np
+    E = ENE_PIC; X0, Y0 = E['cam']
+    ch = dict(pac_chunks('psx', E['file'])); a = pac_chunks('psx', E['file'][:-1])
+    ch[3] = ch[3] + a[3][len(ch[3]):]                          # the first half's screens left in the buffer
+    P = _pal5(ch[9]); fr = _pal5(ch[0xB]).reshape(-1, 4); sc = _palette_scripts(E['stage'])
+    def put(sec, k, j):
+        d, f, n, _ = sc[sec][k][j]; P[d:d + n] = fr[f * 16:(f + n) * 16].reshape(n, 16, 4)
+    put(*E['pal_left'])
+    for k, j in enumerate(E['pal_steps']):
+        if sc[E['pal_section']][k]: put(E['pal_section'], k, j)
+    out = np.zeros((240, 320, 3), np.int64)
+    p1, i1, _ = _layer(ch, 1, X0, Y0, 320, 240); o = i1 > 0; out[o] = P[p1[o], i1[o], :3]
+    p0, i0, f0 = _layer(ch, 0, X0, Y0, 320, 240); c = P[p0, i0]
+    semi = (i0 > 0) & (f0 == 2) & (c[..., 3] == 1); solid = (i0 > 0) & ~semi
+    out[solid] = c[solid][:, :3]; out[semi] = np.minimum(out[semi] + c[semi][:, :3], 31)
+    # objects
+    S, _, _, F = ene_plan(E['file']); objs = []; bats = False   # the records the game loads in that mode
+    for r in (S if sat else F):
+        st, ty, va, po = r[:4]; x, y = struct.unpack('<2H', r[4:]); pool = 2 if po < 2 else po + 1      # pool byte 0/1 = P2, 2 = P3 ...
+        if not (X0 - 0x40 <= x < X0 + 320 + 0x40 and Y0 - 0x40 <= y < Y0 + 240 + 0x40): continue
+        if (pool, ty, va) == E['bat']: bats = True; continue
+        sp = E['sprites'].get((pool, ty, va)) or E['sprites'].get((pool, ty, None))
+        if sp: objs.append(sp + (x - X0, y - Y0))
+    objs = objs[::-1] + ([b for b in E['bats']] if bats else [])
+    def tile(t):
+        if t in cels: return cels[t]
+        return _ene_tile(ch, t)
+    cels = {}
+    fr_, px_, py_, ppal = E['player']; ex = Psx().exe; pl = pac_chunks('psx', 'PLAYER')
+    cel = ex.d[ex.u32(ENE_FRAME_CELS) - ex.b + fr_]; w = ex.u32(ex.u32(ENE_CELS) + 4 * cel)
+    base = struct.unpack_from('<H', ch[7], 0)[0]; src, n, row = w & 0xFFFFFF, w >> 24, 0
+    while n:                                                    # the cel's upload: strips of up to 16 tiles
+        c_ = min(n, 16); n -= c_
+        b_ = np.frombuffer(pl[1][src:src + c_ * 8 * 16], np.uint8).reshape(16, c_ * 8)
+        pix = np.empty((16, c_ * 16), np.int64); pix[:, 0::2] = b_ & 15; pix[:, 1::2] = b_ >> 4
+        for j in range(c_): cels[base + row * 16 + j] = pix[:, 16 * j:16 * j + 16]
+        src += 0x800; row += 1
+    P = P.copy(); P[ENE_PLAYER_PAL] = _pal5(pl[2])[ppal]
+    objs.append((0, fr_, px_, py_))
+    for s_, f, x, y in objs:
+        ps, pl_ = _boot_frame(ch, s_, f)
+        for t, fl, px, py in reversed(ps):
+            i = tile(t)
+            if fl & 0x40: i = i[:, ::-1]
+            if fl & 0x80: i = i[::-1]
+            cc = P[ENE_PLAYER_PAL] if s_ == 0 else P[(pl_ + (fl >> 3 & 7)) & 0x7F]
+            for yy in range(16):
+                for xx in range(16):
+                    X, Y = x + px + xx, y + py + yy
+                    if i[yy, xx] and 0 <= X < 320 and 0 <= Y < 240: out[Y, X] = cc[i[yy, xx], :3]
+    return out
+
+def _lanczos(n_in, n_out, a=3, one=1 << 14):
+    """Integer weights (each row sums to `one`) of a Lanczos-a resample n_in -> n_out, widened for shrinking."""
+    import math, numpy as np
+    sc = n_in / n_out; sup = a * sc; W = np.zeros((n_out, n_in), np.int64)
+    def L(x):
+        if x == 0: return 1.0
+        if abs(x) >= a: return 0.0
+        px = math.pi * x; return a * math.sin(px) * math.sin(px / a) / (px * px)
+    for o in range(n_out):
+        c = (o + 0.5) * sc - 0.5; ws = [(i, L((i - c) / sc)) for i in range(int(math.floor(c - sup)) + 1, int(math.floor(c + sup)) + 1)]
+        tot = sum(w for _, w in ws); iw = {}
+        for i, w in ws: j = min(max(i, 0), n_in - 1); iw[j] = iw.get(j, 0) + w / tot
+        ints = {j: int(round(w * one)) for j, w in iw.items()}
+        k = max(ints, key=lambda j: iw[j]); ints[k] += one - sum(ints.values())
+        for j, w in ints.items(): W[o, j] = w
+    return W
+
+def ene_picture(sat):
+    """The window's picture: (size, size) 15-bit colors (bit 15 clear; 0 = black, drawn over the black inside)."""
+    import numpy as np
+    E = ENE_PIC; x, y, n = E['crop']; img = ene_scene(sat)[y:y + n, x:x + n] * 255 // 31
+    W = _lanczos(n, E['size']); one = 1 << 14
+    t = np.einsum('pj,ojc->opc', W, np.einsum('oi,ijc->ojc', W, img))
+    v = np.clip((t + one * one // 2) // (one * one), 0, 255)
+    c5 = (v * 31 + 127) // 255
+    return (c5[..., 0] | c5[..., 1] << 5 | c5[..., 2] << 10).astype(np.int64)
+
+# ----------------------------------------------------------------- item 13: the CUSTOMIZE MODE window's MUSIC picture
+# An original drawing (no game data): a CD on mid blue, PSX = black with a faint light streak, Saturn = warm silver
+# with two gold / green / pink bands, a fixed beamed note bottom right (tools\cd_design.py is the approved design; this
+# is the same drawing in integer arithmetic, so every system builds the same bytes). 110 x 110, 4 x 4 subsamples, 15-bit;
+# spins one turn in 32 steps (one every 3 frames: 1.6 s). On the console: one 8-bpp image per version whose two halves
+# (rows 0-54, 55-109) each have their own 256-color CLUT, one CLUT pair stored per step (the colors that do not turn
+# keep their entries; the turning ones are fitted per step).
+CD_PIC = dict(size=110, ss=4, steps=32, bg=(48, 88, 160), light=3,   # light from the top left: 3/8 of a turn
+              r8=dict(out=424, rim=408, data=184, stack=152, hole=60),  # radii 53, 51, 23, 19, 7.5 in 1/8 px
+              outline=4,                       # the note's outline: 1 px (4 subsamples)
+              psx=dict(base=(10, 10, 10), rim=(56, 56, 58), hub=(34, 34, 34), stack=(18, 18, 18), grad=8, streak=10,
+                       note=(190, 190, 184), outline=(42, 42, 46)),
+              sat=dict(base=(172, 168, 160), rim=(118, 120, 134), hub=(150, 152, 164), stack=(196, 198, 208), grad=36,
+                       sheen=8, sheen_pow=11, full=2, curve=12, tint=(200, 196, 188),
+                       stops=((242, 168, 56), (188, 226, 84), (236, 116, 168), (112, 212, 128)),
+                       note=(42, 42, 46), outline=(190, 190, 184)))
+_TURN = 1 << 32                        # angles in 1/2^32 turn
+
+@_memo
+def _cd_atans():
+    """atan(2^-i) for i = 0..33 in 1/2^32 turn, from integer series (pi by Machin's formula)."""
+    P = 1 << 128
+    def acot(n):
+        s, t, k, n2 = 0, P // n, 0, n * n
+        while t: s += t // (2 * k + 1) if k % 2 == 0 else -(t // (2 * k + 1)); t //= n2; k += 1
+        return s
+    pi = 16 * acot(5) - 4 * acot(239); out = [_TURN // 8]
+    for i in range(1, 34):
+        s, k = 0, 0
+        while i * (2 * k + 1) < 128:
+            t = (P >> (i * (2 * k + 1))) // (2 * k + 1); s += -t if k % 2 else t; k += 1
+        out.append((s * _TURN + pi) // (2 * pi))
+    return out
+
+def _cd_cossin(a, q=30):
+    """(cos, sin) of an angle in 1/2^32 turn, scaled by 2^q (integer CORDIC, normalized by an integer square root)."""
+    import math
+    a %= _TURN; sx = 1
+    if _TURN // 4 < a <= 3 * _TURN // 4: a -= _TURN // 2; sx = -1   # rotate into [-1/4, 1/4] of a turn
+    elif a > 3 * _TURN // 4: a -= _TURN
+    x, y, z = 1 << 100, 0, a
+    for i, t in enumerate(_cd_atans()):
+        if z >= 0: x, y, z = x - (y >> i), y + (x >> i), z - t
+        else: x, y, z = x + (y >> i), y - (x >> i), z + t
+    m = math.isqrt(x * x + y * y)
+    return sx * ((x << q) + m // 2) // m, sx * ((y << q) + m // 2) // m
+
+def _cd_atan2(y, x):
+    """Angle of (x, y) (numpy int64 arrays, not both 0) in 1/2^32 turn, 0 .. 2^32 - 1 (integer CORDIC)."""
+    import numpy as np
+    x = x.astype(np.int64) << 24; y = y.astype(np.int64) << 24
+    neg = x < 0; z = np.where(neg, _TURN // 2, 0).astype(np.int64)
+    x = np.where(neg, -x, x); y = np.where(neg, -y, y)
+    for i, t in enumerate(_cd_atans()[:31]):
+        d = y > 0
+        x, y, z = np.where(d, x + (y >> i), x - (y >> i)), np.where(d, y - (x >> i), y + (x >> i)), np.where(d, z + t, z - t)
+    return z % _TURN
+
+def _cd_isqrt(v):
+    """Integer square roots of a numpy int64 array (values below 2^52)."""
+    import numpy as np
+    s = np.floor(np.sqrt(v.astype(np.float64))).astype(np.int64)
+    s -= s * s > v; s += (s + 1) * (s + 1) <= v
+    return s
+
+def _cd_note(x8, y8):
+    """The beamed pair of eighth notes (twice the base size), subsample mask; note space in 1/80 of its units."""
+    import numpy as np
+    X = 5 * x8 - 1296; Y = 5 * y8 - 1680        # ((x - 32.4) / 2, (y - 42.0) / 2) in 1/80 (x = x8 / 8)
+    c, s = _cd_cossin(-(22 * _TURN + 180) // 360, 14)
+    m = np.zeros(x8.shape, bool); tops = []
+    for hx, hy in ((-440, -3520), (480, -3320)):          # heads (-5.5, -44.0), (6.0, -41.5)
+        dx, dy = X - hx, Y - hy
+        u = ((dx * c + dy * s) * 1024) // (80 << 14); v = ((-dx * s + dy * c) * 1024) // (80 << 14)   # in 1/1024
+        m |= (290 * u) ** 2 + (420 * v) ** 2 <= (1218 * 1024) ** 2          # (u / 4.2)^2 + (v / 2.9)^2 <= 1
+        sx, top = hx + 272, hy + 1360                                        # stem at hx + 3.4, 17 high
+        m |= (X >= sx - 64) & (X <= sx + 64) & (Y >= hy) & (Y <= top); tops.append((sx, top))
+    (x0, y0), (x1, y1) = tops; dxs = x1 - x0
+    lin = dxs * y0 + (y1 - y0) * (X - x0)                                    # dxs * yb
+    m |= (X >= x0 - 64) & (X <= x1 + 64) & (dxs * Y <= lin + dxs * 24) & (dxs * Y >= lin - dxs * 288)
+    return m
+
+@_memo
+def cd_frames(kind):
+    """The CD's 32 steps: (32, size, size) 15-bit colors (bit 15 clear), as tools\\cd_design.py draws them."""
+    import numpy as np
+    P = CD_PIC; S = P[kind]; N, SS = P['size'], P['ss']; n = N * SS; R = P['r8']; Q = 1 << 16
+    iy, ix = np.mgrid[0:n, 0:n].astype(np.int64)
+    x8 = 2 * ix + 1 - n; y8 = n - 2 * iy - 1                                 # subsample centers in 1/8 px, y up
+    r2 = x8 * x8 + y8 * y8; rq = _cd_isqrt(r2 << 26)                          # radius in 1/2^16 px
+    col = lambda c: np.array(c, np.int64) * Q
+    img = np.zeros((n, n, 3), np.int64); alpha = np.zeros((n, n), bool)
+    data = (r2 >= R['data'] ** 2) & (r2 < R['rim'] ** 2)
+    img[(r2 >= R['rim'] ** 2) & (r2 < R['out'] ** 2)] = col(S['rim'])
+    img[(r2 >= R['stack'] ** 2) & (r2 < R['data'] ** 2)] = col(S['stack'])
+    img[(r2 >= R['hole'] ** 2) & (r2 < R['stack'] ** 2)] = col(S['hub'])
+    ring = np.zeros((n, n), bool)
+    for rr in (R['rim'], R['data'], R['stack']): ring |= ((rr - 4) ** 2 < r2) & (r2 < (rr + 4) ** 2)
+    img[ring] = img[ring] * 3 // 5
+    alpha[(r2 >= R['hole'] ** 2) & (r2 < R['out'] ** 2)] = True
+    nm = _cd_note(x8, y8); d = nm.copy(); o = P['outline']
+    for dy in range(-o, o + 1):
+        for dx in range(-o, o + 1):
+            if dx * dx + dy * dy <= o * o: d |= np.roll(np.roll(nm, dy, 0), dx, 1)
+    img[d] = col(S['outline']); img[nm] = col(S['note']); alpha |= d
+    face_at = data & ~d; fx, fy, fr = x8[face_at], y8[face_at], rq[face_at]; fring = ring[face_at]
+    phi = _cd_atan2(fy, fx); cnt = alpha.reshape(N, SS, N, SS).sum((1, 3))
+    bg = np.array(P['bg'], np.int64) * Q * 16 * (16 - cnt)[..., None]
+    out = np.zeros((P['steps'], N, N), np.int64)
+    def powq(a, e):
+        p = a
+        for _ in range(e - 1): p = (p * a + Q // 2) >> 16
+        return p
+    for k in range(P['steps']):
+        rot = k * _TURN // P['steps']; c, s = _cd_cossin(rot + P['light'] * _TURN // 8)
+        cq = (fx * c + fy * s) // (2 * fr); ac = np.abs(cq)                   # cos(th - light) in 1/2^16
+        face = col(S['base'])[None] + (S['grad'] * cq * fr // (53 * Q))[:, None]
+        if 'stops' in S:
+            th = (phi - rot) % _TURN; st = np.array(S['stops'], np.int64); ns = len(st)
+            t = (((th * 2 * S['full']) >> 16) + fr * S['curve'] // 1000) & 0xFFFF
+            kk = t * ns; i0 = (kk >> 16) % ns; f = kk & 0xFFFF; f = ((f * f) >> 16) * (3 * Q - 2 * f) >> 16
+            sh = st[i0] * (Q - f)[:, None] + st[(i0 + 1) % ns] * f[:, None]
+            sh = (3 * sh + col(S['tint'])[None]) // 4
+            w = powq(ac, S['sheen_pow']) * S['sheen'] // 10
+            face = (face * (Q - w)[:, None] + sh * w[:, None]) >> 16
+        if S.get('streak'): face = face + (powq(ac, 40) * 255 * S['streak'] // 100)[:, None]
+        face = np.where(fring[:, None], face * 3 // 5, face)
+        im = img.copy(); im[face_at] = face
+        v = (im.reshape(N, SS, N, SS, 3).sum((1, 3)) * cnt[..., None] + bg) // (256 * Q)
+        v = np.clip(v, 0, 255) >> 3
+        out[k] = v[..., 0] | v[..., 1] << 5 | v[..., 2] << 10
+    return out
+
+def _cd_kmeans(X, w, K, rounds=30):
+    """Deterministic weighted k-means of integer rows X (exact integer arithmetic): (assignment, integer centers)."""
+    import numpy as np
+    order = np.lexsort(tuple(X.T[::-1]) + (X.sum(1),))
+    C = X[order[(np.arange(K) * (len(X) - 1)) // max(K - 1, 1)]].copy(); a = None
+    xx = (X * X).sum(1)[:, None]
+    for _ in range(rounds):
+        D = xx + (C * C).sum(1)[None] - 2 * (X @ C.T)
+        b = D.argmin(1)
+        if a is not None and (a == b).all(): break
+        a = b; sm = np.zeros(C.shape, np.int64); np.add.at(sm, a, X * w[:, None]); W = np.zeros(K, np.int64); np.add.at(W, a, w)
+        nz = W > 0; C[nz] = (2 * sm[nz] + W[nz, None]) // (2 * W[nz, None])
+    return a, C
+
+@_memo
+def cd_picture(kind):
+    """The MUSIC picture of one version: (size, size) 8-bpp indices, (steps, 2, 256) CLUTs (top / bottom half)."""
+    import numpy as np
+    fr = cd_frames(kind); T, N = fr.shape[0], fr.shape[1]; h = N // 2
+    idx = np.zeros((N, N), np.int64); cl = np.zeros((T, 2, 256), np.int64)
+    for half, (y0, y1) in enumerate(((0, h), (h, N))):
+        seq = fr[:, y0:y1].reshape(T, -1).T                                   # pixels x steps (15-bit colors)
+        X = np.concatenate([seq & 31, seq >> 5 & 31, seq >> 10 & 31], 1)
+        still = (seq == seq[:, :1]).all(1)
+        us, ui = np.unique(seq[still, 0], return_inverse=True)
+        uv, vi, cnt = np.unique(X[~still], axis=0, return_inverse=True, return_counts=True)
+        K = min(256 - len(us), len(uv)); a, C = _cd_kmeans(uv, cnt.astype(np.int64), K)
+        pix = np.zeros(len(seq), np.int64); pix[still] = ui; pix[~still] = len(us) + a[vi.ravel()]
+        idx[y0:y1] = pix.reshape(y1 - y0, N)
+        cl[:, half, :len(us)] = us[None]
+        cl[:, half, len(us):len(us) + K] = (C[:, :T] | C[:, T:2 * T] << 5 | C[:, 2 * T:] << 10).T
+    cl[cl == 0] = 0x8000                                                     # black stays opaque
+    return idx, cl
+
+@_memo
+@_memo
+def boot_data():
+    """The boot data file (bytes) and its summary (the stamp reads v + RELEASE_VERSION).
+    Layout (little-endian): header u16 nload, nitem, npic, 0; u32 frames, load, item, piece, cd (offsets); then
+    nload x (s16 x, y, w, h; u32 offset): images uploaded to VRAM (the last npic = the window's pictures, uploaded one at
+    a time: ENEMY LAYOUT's PSX then Saturn, left and right halves; MUSIC's CD, PSX then Saturn); nitem x (u16 first
+    piece, count; s16 left arrow x, right arrow x, arrow y, 0): texts (MUSIC, PLAYSTATION, SATURN, PRESS START TO EXIT),
+    then the version stamp (0, 0, x, y, width, 0; its picture at BOOT_VER's u, 6 rows), then item 13's ENEMY LAYOUT,
+    PLAYSTATION, SATURN (the second row);
+    pieces x (s16 x, y; u8 u, v; u16 0): the font cells; the ray palette frames (14 x 16 colors); the CD's CLUTs
+    (PSX then Saturn, 32 steps x (top half, bottom half) x 256 colors)."""
+    import numpy as np
+    ch = pac_chunks('psx', 'LABO')
+    rays, frames = boot_rays()
+    p9 = np.frombuffer(ch[9], '<u2').reshape(-1, 16)
+    V = BOOT_VRAM; blobs = []                                   # (x, y, w halfwords, h, u16 list)
+    blobs.append(V['rays'] + (80, 240, _boot_4bpp(rays, 80)))
+    from collections import deque
+    def inside_of(bx):                                          # black inside: an unused index set to opaque black
+        H, W = bx.shape; inside = np.zeros((H, W), bool)
+        q = deque([(H // 2, W // 2)]); inside[H // 2, W // 2] = True
+        while q:
+            y, x = q.popleft()
+            for yy, xx in ((y + 1, x), (y - 1, x), (y, x + 1), (y, x - 1)):
+                if 0 <= yy < H and 0 <= xx < W and not inside[yy, xx] and bx[yy, xx] == 0: inside[yy, xx] = True; q.append((yy, xx))
+        assert not inside[0].any() and not inside[-1].any() and not inside[:, 0].any() and not inside[:, -1].any(), 'box not closed'
+        return inside
+    S_ = BOOT_FRAME; src, bpal = _boot_sprite_src(*S_['sprite'])   # the selection box in BOOT_FRAME: the frame's 1-px
+    W_, H_ = BOOT_BOX[:2]; box = np.zeros((H_, W_), np.uint8)       # margin plus one empty row top and bottom
+    box[1:H_ - 1] = _boot_slice(src, W_, H_ - 2, S_['cols'], S_['rows'])
+    assert (box[32:H_ - 32] == box[32]).all()                       # the drawn middle band repeats (b_draw's 64-row pieces)
+    free = [i for i in range(1, 16) if i not in set(box.flatten())]
+    bpal[free[0]] = 0x8000; box = box.copy(); box[inside_of(box)] = free[0]; H, W = box.shape
+    blobs.append(V['box'] + ((W + 3) // 4, H, _boot_4bpp(box, (W + 3) // 4)))
+    hb, hcl, _, _ = boot_help_box()                             # the help box: two 4-bpp halves, its own CLUT
+    hk = V['help_split']; assert hk % 4 == 0
+    hbs = [hb[:, :hk], hb[:, hk:]]
+    for pos, h_ in zip(V['help'], hbs):
+        blobs.append(pos + ((h_.shape[1] + 3) // 4, h_.shape[0], _boot_4bpp(h_, (h_.shape[1] + 3) // 4)))
+    blobs.append(V['help_clut'] + (16, 1, hcl))
+    hx, hy, hw_, hh_ = BOOT_AT['help']; b_ = BOOT_HELP['margin']; tx, ty = BOOT_AT['help_text']
+    assert hx + b_ <= tx and tx + BOOT_HELP['w'] <= hx + hw_ - b_ and hy + b_ <= ty \
+        and ty + BOOT_HELP['line'] * BOOT_HELP['rows'] - 1 <= hy + hh_ - b_, 'help text area'
+    tx = BOOT_AT['help_text'][0]
+    hl = BOOT_HELP['line']; hpic = np.zeros((hl * BOOT_HELP['rows'] * len(BOOT_HELP['text']), (BOOT_HELP['w'] + 7) // 4 * 4), np.uint8)
+    tb = np.frombuffer(pac_chunks('psx', 'COMNCHAR')[0x101], np.uint8)[2 * 32768:2 * 32768 + 24 * 128].reshape(24, 128)
+    tf = np.empty((24, 256), np.uint8); tf[:, 0::2] = tb & 15; tf[:, 1::2] = tb >> 4   # the dialogue font's first three rows
+    for r_, lines in enumerate(BOOT_HELP['text']):              # each row's help: `rows` lines, centered by their ink
+        assert len(lines) <= BOOT_HELP['rows']
+        dy = (BOOT_HELP['rows'] - len(lines)) * hl // 2         # fewer lines: centered in the box
+        for l_, line in enumerate(lines):
+            ln = np.zeros((hl, 8 * len(line)), np.uint8)
+            for k, c in enumerate(line):
+                n = BOOT_HELP_CELLS.index(c); ln[:, 8 * k:8 * k + 8] = tf[8 * (n // 32):8 * (n // 32) + 8, 8 * (n % 32):8 * (n % 32) + 8]
+            cols = np.nonzero(ln.any(0))[0]; ln = ln[:, cols.min():cols.max() + 1]; lw = ln.shape[1]
+            assert lw + 1 <= BOOT_HELP['w'], ('help line too long', line)
+            x = (BOOT_HELP['w'] - lw) // 2; y = (r_ * BOOT_HELP['rows'] + l_) * hl + dy
+            ox0 = BOOT_FRAME['at'][0] + BOOT_FRAME['fill'][0]; ox1 = BOOT_FRAME['at'][0] + BOOT_FRAME['size'][0] - BOOT_FRAME['fill'][0] - 1
+            assert tx + x - ox0 >= BOOT_HELP['side'] and ox1 - (tx + x + lw - 1) >= BOOT_HELP['side'], ('help line too wide', line)
+            hpic[y:y + hl, x:x + lw] = ln                       # the font's own shading, no shadow (as the dialogue)
+    hts = [hpic[:, :256], hpic[:, 256:]]                        # 256 px + the rest (one texture page each)
+    assert hts[1].shape[1] > 0 and hpic.shape[1] % 4 == 0
+    for pos, h_ in zip(V['help_text'], hts):
+        blobs.append(pos + (h_.shape[1] // 4, h_.shape[0], _boot_4bpp(h_, h_.shape[1] // 4)))
+    from collections import Counter
+    f_, c_, n_ = BOOT_HELP['pal']
+    blobs.append(V['help_text_clut'] + (16, 1, [0] + [int(c) for c in np.frombuffer(pac_chunks('psx', f_)[c_], '<u2').reshape(-1, 16)[n_][1:]]))
+    news = [V['help_text'][0] + (64, hpic.shape[0]), V['help_text'][1] + (hts[1].shape[1] // 4, hpic.shape[0]),
+            V['help_text_clut'] + (16, 1),
+            V['help'][0] + ((hk + 3) // 4, hb.shape[0]), V['help'][1] + ((hb.shape[1] - hk + 3) // 4, hb.shape[0]),
+            V['help_clut'] + (16, 1)]
+    for x, y, w, h_ in news:
+        assert x // 64 == (x + w - 1) // 64 and y // 256 == (y + h_ - 1) // 256, 'help image crosses a texture page'
+        assert sum(1 for bx_, by_, bw_, bh_, _ in blobs if bx_ < x + w and x < bx_ + bw_ and by_ < y + h_ and y < by_ + bh_) == 1, 'help VRAM overlap'
+    assert BOOT_BOX_DRAW_H >= 64 and BOOT_BOX[1] - 64 >= 64, 'box band chunks'
+    f0, f1 = BOOT_FONT_ROWS; pg = _boot_page(ch)
+    blobs.append((V['font'][0], V['font'][1] + f0, 64, f1 - f0, _boot_4bpp(pg[f0:f1], 64)))
+    arrows = np.zeros((9, 16), np.uint8)
+    for y, r in enumerate(BOOT_ARROW):
+        for x, c in enumerate(r):
+            if c == '#': arrows[y, x] = 7; arrows[y, 12 - x] = 7      # the font's main color (white / orange)
+    blobs.append(V['font'] + (4, 9, _boot_4bpp(arrows, 4)))
+    # the version stamp: v + the version in BOOT_VER_FONT, the main color of the small font's PRESS START letters (as the
+    # game draws them), the stage-select hint's shadow one pixel down and right
+    ink = Counter(int(i) for c in BOOT_TEXT[3] if c != ' ' for i in pg[BOOT_SMALL[c][1]:BOOT_SMALL[c][1] + 16,
+                                                                 BOOT_SMALL[c][0]:BOOT_SMALL[c][0] + 16].flatten() if i)
+    gs = [np.array([[c == '#' for c in r] for r in BOOT_VER_FONT[ch_].split('|')]) for ch_ in 'v' + RELEASE_VERSION]
+    vw = sum(g.shape[1] for g in gs) + len(gs) - 1; stamp = np.zeros((6, vw + 1), np.uint8); x = 0
+    for g in gs:
+        ys, xs = np.nonzero(g); stamp[ys + 1, xs + x + 1] = 2; x += g.shape[1] + 1
+    x = 0
+    for g in gs:
+        ys, xs = np.nonzero(g); stamp[ys, xs + x] = 1; x += g.shape[1] + 1
+    assert BOOT_VER['u'] >= 16 and BOOT_VER['u'] + vw + 1 <= 256, 'version stamp'
+    blobs.append((V['font'][0] + BOOT_VER['u'] // 4, V['font'][1], (vw + 4) // 4, 6, _boot_4bpp(stamp, (vw + 4) // 4)))
+    cl = [list(map(int, frames[0])), bpal, list(map(int, p9[BOOT_FONT_PAL[0]])), list(map(int, p9[BOOT_FONT_PAL[1]])),
+          [0, int(p9[BOOT_FONT_PAL[0]][ink.most_common(1)[0][0]]), M8K_HINT_CLUT[2]] + [0] * 13]
+    blobs.append((V['clut'], V['clut_y'] + 2, 80, 1, sum(cl, [])))
+    # texts
+    A = BOOT_AT; items, pieces = [], []
+    rows = dict(enumerate(A['rows']))
+    def text(t, row, kind):                                     # kind: caption, value, press
+        big = kind == 'value'; cells = boot_layout(t, big); x0, x1, y0, y1 = _boot_ink(ch, cells, big)
+        if kind == 'press': X, Y = A['press'][0] - x0, A['press'][1] - y0
+        else:                                                    # captions (small font) over the values, all centered
+            X = A['center'] - (x1 - x0) // 2 - x0; Y = rows[row] - (A['caption'] if kind == 'caption' else 0) - y0
+        al, ar, ay = (X + x0 - A['gap'] - 5, X + x1 + A['gap'], rows[row] + (y1 - y0 - 9) // 2) if big else (0, 0, 0)
+        items.append((len(pieces), len(cells), al, ar, ay))
+        pieces.extend((X + dx, Y, u, v) for dx, u, v in cells)
+    T = BOOT_TEXT
+    for t, row, kind in ((T[0], 0, 'caption'), (T[1], 0, 'value'), (T[2], 0, 'value'), (T[3], None, 'press')):
+        text(t, row, kind)                                      # 0-3: MUSIC, its values, PRESS START TO EXIT
+    items.append((len(pieces), 0, BOOT_VER['right'] - vw, BOOT_VER['top'], vw + 1))      # 4: the version stamp
+    for t, row, kind in ((T[4], 1, 'caption'), (T[1], 1, 'value'), (T[2], 1, 'value')):  # 5-7: item 13's ENEMY LAYOUT row
+        text(t, row, kind)
+    # the title and the window (CUSTOMIZE MODE layout)
+    ti, tw = boot_title()
+    blobs.append(V['title'] + ((tw + 3) // 4, 16, _boot_4bpp(ti, (tw + 3) // 4)))
+    pa, pb, inner = boot_pv(); PW, PH = BOOT_PV['size']
+    blobs.append(V['pv'][0] + ((PW + 3) // 4, PH, _boot_4bpp(pa, (PW + 3) // 4)))
+    blobs.append(V['pv'][1] + ((PW + 3) // 4, PH, _boot_4bpp(pb, (PW + 3) // 4)))
+    sp9 = np.frombuffer(pac_chunks('psx', 'SELECT')[9], '<u2').reshape(-1, 16)
+    pvc = list(map(int, sp9[BOOT_PV['pal'] + 2]))
+    f_, c_, n_ = BOOT_PV_CORNERS['pal']; red = int(np.frombuffer(pac_chunks('psx', f_)[c_], '<u2').reshape(-1, 16)[n_][BOOT_PV_CORNERS['index']])
+    assert (red & 31) > 2 * (red >> 5 & 31) and (red & 31) > (red >> 10 & 31), 'corner red'   # a red entry
+    rows = {int(y) for i in BOOT_PV_CORNERS['map'] for y in np.nonzero(pa == i)[0]}   # the window's corner blocks
+    assert rows and all(y < 16 or y > PH - 16 for y in rows), 'corner colors elsewhere'   # in Mega Man's red
+    for i, f in BOOT_PV_CORNERS['map'].items():                 # each shade: the red scaled per 5-bit channel
+        c = sum(min(31, int((red >> sh & 31) * f + 0.5)) << sh for sh in (0, 5, 10)); pvc[i] = c | (pvc[i] & 0x8000)
+    cl2 = [list(map(int, p9[BOOT_TITLE['pal']])), pvc, list(map(int, sp9[BOOT_PV['pal'] + 3]))]
+    blobs.append((V['clut'] + 80, V['clut_y'] + 2, 48, 1, sum(cl2, [])))
+    npic = 0                                                    # item 13: the window's pictures, PSX then Saturn
+    for sat in (0, 1):                                          # (left and right halves; uploaded by the boot screen)
+        pic = ene_picture(sat); hw = ENE_PIC['size'] // 2
+        for k in (0, 1):
+            blobs.append(V['pic'][k] + (hw, ENE_PIC['size'], [int(v) for v in pic[:, k * hw:(k + 1) * hw].flatten()])); npic += 1
+    cdcl = []
+    for kind in ('psx', 'sat'):                                         # MUSIC: the CD of each version (8 bpp)
+        ix, cl = cd_picture(kind); n = CD_PIC['size']
+        blobs.append(V['pic'][0] + (n // 2, n, [int(ix[y, x]) | int(ix[y, x + 1]) << 8 for y in range(n) for x in range(0, n, 2)])); npic += 1
+        cdcl += [int(c) for c in cl.flatten()]
+    cx, cy = V['cd_clut']                                               # the CD's CLUT rows overlap no picture
+    assert not any(x < cx + 256 and cx < x + w and y < cy + 2 and cy < y + h for x, y, w, h, _ in blobs), 'CD CLUT'
+    n_ = lambda k: items[k][1]                                  # words per frame in b_draw (PRIMS: 0x200 per buffer)
+    words = 5 * (n_(3) + max(n_(1), n_(2)) + n_(0) + max(n_(6), n_(7)) + n_(5) + 4)
+    words += 5 * (1 + 2 + -(-(BOOT_BOX_DRAW_H - 64) // 64) + 1 + 1 + 2 + 2 + 2 + 2) + 4 * 7 + 2 * 12
+    assert words <= 0x200, ('boot screen primitives', words)
+    hdr = 28; load_off = hdr; item_off = load_off + 12 * len(blobs); piece_off = item_off + 12 * len(items)
+    frames_off = piece_off + 8 * len(pieces); cd_off = frames_off + 2 * frames.size; data_off = cd_off + 2 * len(cdcl)
+    out = bytearray(struct.pack('<4H5I', len(blobs), len(items), npic, 0, frames_off, load_off, item_off, piece_off, cd_off))
+    tail = bytearray(); offs = []
+    for x, y, w, h, words in blobs:
+        assert len(words) == w * h, (x, y, w, h, len(words))
+        offs.append(data_off + len(tail)); tail += struct.pack(f'<{len(words)}H', *words)
+        tail += bytes(-len(tail) % 4)                         # every LoadImage source on a word (00 item 123)
+    for (x, y, w, h, words), o in zip(blobs, offs): out += struct.pack('<4hI', x, y, w, h, o)
+    for it in items: out += struct.pack('<2H3hH', *it, 0)
+    for x, y, u, v in pieces: out += struct.pack('<2h2BH', x, y, u, v, 0)
+    out += struct.pack(f'<{frames.size}H', *map(int, frames.flatten()))
+    out += struct.pack(f'<{len(cdcl)}H', *cdcl)
+    assert len(out) == data_off and data_off % 4 == 0
+    out += tail
+    assert BOOT_BUF + len(out) <= BOOT_BUF_END
+    return bytes(out), dict(boot_bytes=len(out), boot_loads=len(blobs), boot_pieces=len(pieces))
+
+# ----------------------------------------------------------------- M8t4: the stage-select ticker (item 11's music toggles)
 # Stage select (02b §Stage select): mode function 0x800FF8C4, state struct 0x8017054C (+0 state, 1 = waiting for input;
 # +4 = stage under the cursor, Tengu Man = 3). Its init 0x800FF948 reloads DEMO.BIN (overlay 0) when another overlay
 # is loaded, then streams file 0x72 (`jal 0x800FB9C0` at 0x800FF9C8, a0 = 0x72) and waits for it; every frame after
 # that it renders through `jal 0x800F96C0` at 0x800FF92C. M8t4: the ticker overlay is part of DEMO.BIN (after the M7
 # code), so it is in RAM whenever the stage select runs and the stage select's CD reads stay the game's own (an extra
 # read of the ticker before file 0x72 froze real hardware intermittently with either CD loader); DEMO.BIN moves to a
-# larger slot in the free sectors. The render call goes through tk_frame (first word of the ticker code). With the cursor on Tengu Man, tk_frame draws the pedestal ticker ("♪ PLAYSTATION" / "♪ SATURN", from
-# entry 28's LBA) and the blinking hint under the platform ("- [SELECT] : CHANGE MUSIC -") while the stage select is on
+# larger slot in the free sectors. The render call goes through tk_frame (first word of the ticker code). With the cursor on a portrait with a music choice, tk_frame draws the pedestal ticker ("♪ PLAYSTATION" / "♪ SATURN",
+# from that level's choice) and the blinking hint under the platform ("- [SELECT] : CHANGE MUSIC -") while the stage select is on
 # screen: state 1 (waiting for input), 3 (boss chosen) and 4 up to step 1 (the banner sliding in; step 3 = the white
-# flash and the boss-intro screen, +1 = step). In state 1 Select rewrites entry 28's LBA and size (the PSX's, read from
-# the user's disc, or the converted bank's) and plays the toggle sound. Everything is drawn on the fade's OT entry with
+# flash and the boss-intro screen, +1 = step). In state 1 Select flips that level's override (OV) and plays the toggle sound; mus_apply
+# applies it when the stage select is left (item 11). Everything is drawn on the fade's OT entry with
 # 4-bpp sprites from VRAM x 960-1023, y 256-290 (unused there).
 M8K_BASE = 0x801DD000                 # highest link address checked for the ticker code (it now sits inside DEMO.BIN)
 M8K_PRIMS = 0x801E8000                # 2 x 0x800 bytes of primitives (free RAM at the stage select)
 M8K_INIT_CALL, M8K_INIT_FP = 0x800FF9C8, '926c3991090f'     # jal 0x800FB9C0 (stream file 0x72), a0 set in the delay slot
 M8K_RENDER_CALL, M8K_RENDER_FP = 0x800FF92C, 'd6e9aa9f4173' # jal 0x800F96C0 (render the rest)
-M8K_TENGU = 3                         # stage under the cursor: Tengu Man
 M8K_SELECT = 0x100                    # pad bit of Select (pad pressed this frame 0x801B2958)
 M8K_SOUND = 0x0E                      # common-bank sound (PCOMMON, loaded everywhere; chosen for the toggle)
 M8K_TICK_GAP = 40                     # px between ticker passes; 1 px every 2 frames (30 px/s)
-M8K_BLINK = (90, 60)                  # hint shown / hidden, frames
-M8K_HINT_XY = (202, 220)              # hint's top-left on screen (its shadow adds a row and a column): centred
+M8K_BLINK = (60, 60)                  # hint shown / hidden, frames (1 s / 1 s; hard switch)
+M8K_HINT_XY = (202, 220)              # hint's top-left on screen (its shadow adds a row and a column): centered
                                       # under the platform, its last row inside 8 lines of overscan
 M8K_INK = 0x57F1                      # ticker letters: the panel's screen green
-M8K_HINT_CLUT = (0, 0x7FFF, 0x1442, 0x5AB5)   # transparent, white, dark shadow, light grey (button corners)
+M8K_HINT_CLUT = (0, 0x7FFF, 0x1442, 0x5AB5)   # transparent, white, dark shadow, light gray (button corners)
 M8K_SPANS = ((209, 286), (208, 287), (208, 287), (207, 288), (207, 288), (207, 288), (210, 285))  # panel rows y 204-210
 M8K_NOTE = ('..#..', '..##.', '..#.#', '..#..', '.##..', '###..', '.#...')
 M8K_SMALL = {'S': '###|#..|###|..#|###', 'E': '###|#..|##.|#..|###', 'L': '#..|#..|#..|#..|###',
@@ -5227,7 +8163,7 @@ def m8k_small(text):
     return out
 
 def m8k_hint():
-    """The hint line as index rows (1 white, 2 shadow, 3 grey corner): '- ', the button (15 x 4 over the small
+    """The hint line as index rows (1 white, 2 shadow, 3 gray corner): '- ', the button (15 x 4 over the small
     'SELECT'), ' : CHANGE MUSIC -', all in the small letters; 10 rows of glyphs (text on rows 3-7), the shadow one
     row and column further."""
     lab = m8k_small('SELECT'); H = 10
@@ -5255,18 +8191,23 @@ typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32; 
 extern void render_rest(void);                 /* 0x800F96C0 */
 extern void add_prim(void *ot, void *p);       /* 0x800D313C: libgpu AddPrim */
 extern void load_image(void *rect, void *src); /* 0x800D3E84: libgpu LoadImage */
-extern void sound_centred(int id, int a);      /* 0x800FD100 */
+extern void sound_centered(int id, int a);      /* 0x800FD100 */
+extern void yield_(int n);                     /* 0x800F7ECC: wait n frames */
+extern void mus_apply(u32 any, u32 sat);       /* resident (item 11): every music entry = the PSX file / the Saturn bank */
+#define PAD_HELD   (*(volatile u16 *)0x801B2954)
 #define PAD_NEW    (*(volatile u16 *)0x801B2958)
 #define DRAWBUF    (*(volatile u32 *)0x80162A8C)
 #define DRAWSTRUCT (*(volatile u32 *)0x80170334)
 #define SS_STATE   (*(volatile u8 *)0x8017054C)
 #define SS_STEP    (*(volatile u8 *)0x8017054D)
 #define SS_CUR     (*(volatile u8 *)0x80170550)
-#define ENTRY      ((volatile u32 *)@ENTRY@)
+#define SS_NEXT    (*(volatile u8 *)0x8017055A)   /* state after state 3's countdown */
+#define SS_PHASE   (*(volatile u8 *)0x801C336C)   /* story phase: the Wily castle is open from 5 */
 #define PRIMS      ((u32 *)@PRIMS@)
-/* filled in by the build: entry 28's (LBA, size) on the user's disc and the converted bank's; the images */
-volatile u32 ent_ps[2] __attribute__((section(".data"))) = {1, 1};
-volatile u32 ent_sat[2] __attribute__((section(".data"))) = {1, 1};
+#define MUS        ((volatile u8 *)@MUS@)      /* item 11's state (resident): G, then one override per portrait */
+#define G_         (MUS[@G@])                  /* global choice: 0 PSX, 1 Saturn */
+#define OV         (MUS + @OV@)                /* per stage-select cursor value: 0 = follow G, 1 = PSX, 2 = Saturn */
+/* filled in by the build: the images */
 u16 img_ps[64 * 7] __attribute__((aligned(4), section(".data"))) = {1};
 u16 img_sat[64 * 7] __attribute__((aligned(4), section(".data"))) = {1};
 u16 img_hint[@HINT_HW@ * @HINT_H@] __attribute__((aligned(4), section(".data"))) = {1};
@@ -5275,22 +8216,34 @@ static const s16 r_ps[4] = {960, 256, 64, 7}, r_sat[4] = {960, 264, 64, 7}, r_cl
 static const s16 r_hint[4] = {960, 280, @HINT_HW@, @HINT_H@}, r_hclut[4] = {976, 272, 16, 1};
 static const u16 clut_tk[16] = {0, @INK@}, clut_hint[16] = @HINT_CLUT@;
 static u32 frames __attribute__((section(".data"))) = 0, blink __attribute__((section(".data"))) = 0;
-static u8 was __attribute__((section(".data"))) = 0;
+static u8 was __attribute__((section(".data"))) = 0, prev __attribute__((section(".data"))) = 0;
+static u32 is_level(u32 c) { return c < 16 && (@LEVELS@ >> c & 1); }   /* a portrait with a toggle */
+static u32 eff(u32 c) { u32 o = OV[c]; return o ? o - 1 : G_; }        /* the version that level plays */
 void tk_frame(void)
 {
-  /* shown while the stage select is on screen: waiting for input (1), the boss chosen (3) and the banner sliding
-     in (4, step 1); gone from the white flash on (4, step 2+) */
-  u32 st = SS_STATE, on = st == 1 || st == 3 || (st == 4 && SS_STEP <= 1);
-  if (on && SS_CUR == @TENGU@) {
+  /* shown while the stage select is on screen: waiting for input (1), the portrait chosen (3), the banner sliding
+     in (4, step 1), and the fade-outs (fade 0x0B, its quads on +0x94 cover it) to a stage without the boss intro (2:
+     a beaten boss, Duo's stage, the intro stage), to the Wily map (5, step 0) and to Dr. Light's lab (6). Gone from the
+     boss intro's white flash on (4, step 2+) and on the Wily map (5, step 1+). Not on the visit that unlocks the Wily
+     castle (its opening goes through state 3 into state 8, the unlock animation): shown from state 1 on */
+  u32 st = SS_STATE, cur = SS_CUR, stp = SS_STEP, lev = is_level(cur) && (cur != 0x0A || SS_PHASE >= 5);   /* Wily: once open */
+  u32 on = st == 1 || st == 2 || (st == 3 && SS_NEXT != 8) || (st == 4 && stp <= 1) || (st == 5 && stp == 0) || st == 6;
+  /* the stage select leaves its input state (x on a portrait, the frame it is pressed): every music entry = that
+     level's version (the global choice for anything else) until the stage select's init sets the global choice again;
+     the boss-intro banner's jingle (state 3) and everything of the level come after this */
+  if (prev == 1 && st != 1) mus_apply(0, lev ? eff(cur) : G_);
+  prev = st;
+  if (on && lev) {
     u32 *p = PRIMS + (DRAWBUF & 1) * 0x200;
-    int sat = ENTRY[0] == ent_sat[0], j;
+    int sat = eff(cur), j;
     u32 tw, vb, P, pos, y, y0;
     if (!was) { load_image((void *)r_ps, img_ps); load_image((void *)r_sat, img_sat); load_image((void *)r_clut, (void *)clut_tk);
                 load_image((void *)r_hint, img_hint); load_image((void *)r_hclut, (void *)clut_hint); was = 1; frames = 0; blink = 0; }
+    else if (cur != was - 1) frames = 0;                       /* another portrait: the ticker starts again */
+    was = cur + 1;
     if (st == 1 && (PAD_NEW & @SELECT@)) {
-      sat ^= 1;
-      ENTRY[0] = sat ? ent_sat[0] : ent_ps[0]; ENTRY[1] = sat ? ent_sat[1] : ent_ps[1];
-      sound_centred(@SOUND@, 0); frames = 0;
+      sat ^= 1; OV[cur] = sat ? 2 : 1;
+      sound_centered(@SOUND@, 0); frames = 0;
     }
     tw = sat ? @PX_SAT@ : @PX_PS@; vb = sat ? 8 : 0; P = tw + @GAP@; pos = (frames >> 1) % P;
     /* Clipped to the panel's row spans by the drawing area (E3 / E4 per row), the strip always drawn from u = 0:
@@ -5334,10 +8287,147 @@ void tk_frame(void)
   } else was = 0;
   render_rest();
 }
+/* Item 11's boot screen (front-end mode 0, once per power-on, before the intro movie; called by the resident boot
+   hook after it loaded this overlay; 03 §Open plans item 11 "Boot screen design"). It reads the boot data (the
+   pictures, read from the user's discs by the builder) through the virtual file entry boot_vfe to @BUF@, uploads them
+   to VRAM x 640-1023, y 256-511 (unused before the title) and draws, back to front: the stage select's rays with
+   their palette cycle, the selection box with the rows MUSIC and ENEMY LAYOUT (a white small-font caption over each
+   value; the highlighted value orange with blinking arrows), the window with the highlighted row's picture (MUSIC: the
+   spinning CD of the chosen version, its CLUTs rewritten every @CD_STEP@ frames; ENEMY LAYOUT: that layout's scene),
+   the help box with the highlighted row's help, PRESS START TO EXIT, the version stamp. The screen opens on MUSIC.
+   Up / Down: the other row (sound @S_ROW@); Left / Right: the highlighted row's value (sound @S_VAL@); Start alone
+   confirms (sound @S_OK@), sets the global music choice and the enemies byte, fades to black and waits until every
+   button is released, so the press does not skip the intro. */
+typedef struct { s16 x, y, w, h; u32 off; } BLoad;
+typedef struct { u16 first, n; s16 al, ar, ay, z; } BItem;
+typedef struct { s16 x, y; u8 u, v; u16 z; } BPiece;
+typedef struct { u16 nload, nitem, npic, z; u32 frames, load, item, piece, cd; } BHdr;
+extern void file_load(int idx, void *dst);     /* 0x800FB7A4 */
+extern int load_done(void);                    /* 0x800FC1E0 */
+u32 boot_vfe[6] __attribute__((aligned(4), section(".data"))) = {1};   /* the builder writes the entry in here */
+#define BUF   ((u8 *)@BUF@)
+#define OT    ((void *)(DRAWSTRUCT + 0x94))
+#define CLUT(x, y) ((u32)((y) << 6 | (x) >> 4))
+#define GRAY(c) ((u32)(c) << 16 | (u32)(c) << 8 | (u32)(c))
+#define TP(x, y, bpp, abr) (1u << 10 | (abr) << 5 | (bpp) << 7 | ((y) >> 8) << 4 | (x) >> 6)
+static u32 *bp __attribute__((section(".data"))) = 0;
+static void b_mode(u32 tp) { bp[0] = 1 << 24; bp[1] = 0xE1u << 24 | tp; add_prim(OT, bp); bp += 2; }
+static void b_sprt(int x, int y, int u, int v, int w, int h, u32 clut)
+{
+  bp[0] = 4 << 24; bp[1] = 0x65u << 24 | 0x808080; bp[2] = (u32)(y & 0xFFFF) << 16 | (x & 0xFFFF);
+  bp[3] = clut << 16 | v << 8 | u; bp[4] = h << 16 | w; add_prim(OT, bp); bp += 5;
+}
+static void b_tile(int x, int y, int w, int h, u32 code, u32 c)   /* 0x60 opaque, 0x62 semi-transparent */
+{
+  bp[0] = 3 << 24; bp[1] = code << 24 | c; bp[2] = (u32)y << 16 | x; bp[3] = h << 16 | w; add_prim(OT, bp); bp += 4;
+}
+static void b_text(const BHdr *h, int k, u32 clut, int arrows)
+{
+  const BItem *it = (const BItem *)(BUF + h->item) + k;
+  const BPiece *p = (const BPiece *)(BUF + h->piece) + it->first;
+  u32 i;
+  if (arrows && it->n) { b_sprt(it->al, it->ay, 0, 0, 5, 9, clut); b_sprt(it->ar, it->ay, 8, 0, 5, 9, clut); }
+  for (i = 0; i < it->n; i++) b_sprt(p[i].x, p[i].y, p[i].u, p[i].v, 16, 16, clut);
+}
+/* one frame; prims added to the fade's OT entry are drawn in reverse order, so the front comes first */
+static void b_draw(const BHdr *h, u32 sat, u32 ene, u32 row, u32 arrows, u32 dark)   /* arrows: bit 0 the arrows,
+                                                                                  bit 1 PRESS START TO EXIT */
+{
+  static const u32 cl_w = CLUT(@CLUT_X@ + 32, @CLUT_Y@ + 2), cl_o = CLUT(@CLUT_X@ + 48, @CLUT_Y@ + 2);
+  bp = PRIMS + (DRAWBUF & 1) * 0x200;
+  if (dark) { b_tile(0, 0, 320, 240, 0x62, GRAY(dark)); b_mode(TP(0, 0, 0, 2)); }       /* B - F: towards black */
+  { const BItem *vs = (const BItem *)(BUF + h->item) + 4;                       /* the version stamp (6 rows) */
+    b_sprt(vs->al, vs->ar, @VER_U@, 0, vs->ay, 6, CLUT(@CLUT_X@ + 64, @CLUT_Y@ + 2)); }
+  if (arrows & 2) b_text(h, 3, cl_w, 0);
+  b_text(h, 1 + sat, row == 0 ? cl_o : cl_w, row == 0 && (arrows & 1)); b_text(h, 0, cl_w, 0);   /* captions white */
+  b_text(h, 6 + ene, row == 1 ? cl_o : cl_w, row == 1 && (arrows & 1)); b_text(h, 5, cl_w, 0);   /* item 13: ENEMY LAYOUT */
+  b_mode(TP(@FONT_X@, @FONT_Y@, 0, 0));
+  { int k_, n_; u32 cb = CLUT(@CLUT_X@ + 16, @CLUT_Y@ + 2);     /* the box: its ends, its middle band in 64-row pieces */
+    b_sprt(@BOX_SX@, @BOX_SY@, (@BOX_X@ & 63) * 4, @BOX_Y@ & 255, @BOX_W@, 32, cb);
+    for (k_ = 0; k_ < @BOX_DH@ - 64; k_ += n_) {
+      n_ = @BOX_DH@ - 64 - k_ < 64 ? @BOX_DH@ - 64 - k_ : 64;
+      b_sprt(@BOX_SX@, @BOX_SY@ + 32 + k_, (@BOX_X@ & 63) * 4, (@BOX_Y@ + 32) & 255, @BOX_W@, n_, cb);
+    }
+    b_sprt(@BOX_SX@, @BOX_SY@ + @BOX_DH@ - 32, (@BOX_X@ & 63) * 4, (@BOX_Y@ + @BOX_H@ - 32) & 255, @BOX_W@, 32, cb); }
+  b_mode(TP(@BOX_X@, @BOX_Y@, 0, 0));
+  b_sprt(@HT_SX@, @HT_SY@, (@HT_X@ & 63) * 4, (@HT_Y@ + @HT_RH@ * row) & 255, 256, @HT_RH@,
+         CLUT(@HTC_X@, @HTC_Y@));                                                  /* the highlighted row's help */
+  b_sprt(@HT_SX@ + 256, @HT_SY@, (@HT2_X@ & 63) * 4, (@HT2_Y@ + @HT_RH@ * row) & 255, @HT2_W@, @HT_RH@,
+         CLUT(@HTC_X@, @HTC_Y@));                                                  /* its last 256+ columns */
+@HELP_BOX@
+  b_sprt(@TI_SX@, @TI_SY@, 0, @TI_Y@ & 255, @TI_W@, 16, CLUT(@CLUT_X@ + 80, @CLUT_Y@ + 2));       /* CUSTOMIZE MODE */
+  b_sprt(@PV_SX@, @PV_SY@, 0, @PA_Y@ & 255, @PV_W@, @PV_H@, CLUT(@CLUT_X@ + 96, @CLUT_Y@ + 2));  /* the window's frame */
+  b_mode(TP(@PA_X@, @PA_Y@, 0, 0));
+  b_sprt(@PV_SX@, @PV_SY@, 0, @PB_Y@ & 255, @PV_W@, @PV_H@, CLUT(@CLUT_X@ + 112, @CLUT_Y@ + 2)); /* its sprocket strips */
+  b_mode(TP(@PB_X@, @PB_Y@, 0, 0));
+  if (row) {                              /* the window's picture: ENEMY LAYOUT's scene (15 bpp) */
+    b_sprt(@PV_SX@ + @PI_X@ + @PIC_W@, @PV_SY@ + @PI_Y@, @PIC1_X@ & 63, @PIC1_Y@ & 255, @PIC_W@, @PIC_H@, 0);
+    b_mode(TP(@PIC1_X@, @PIC1_Y@, 2, 0));
+    b_sprt(@PV_SX@ + @PI_X@, @PV_SY@ + @PI_Y@, @PIC0_X@ & 63, @PIC0_Y@ & 255, @PIC_W@, @PIC_H@, 0);
+    b_mode(TP(@PIC0_X@, @PIC0_Y@, 2, 0));
+  } else {                                /* MUSIC's CD (8 bpp): top and bottom halves, each with its own CLUT */
+    b_sprt(@PV_SX@ + @PI_X@, @PV_SY@ + @PI_Y@ + @CD_H@, (@PIC0_X@ & 63) * 2, (@PIC0_Y@ + @CD_H@) & 255, 2 * @PIC_W@, @PIC_H@ - @CD_H@, CLUT(@CDX@, @CDY@ + 1));
+    b_sprt(@PV_SX@ + @PI_X@, @PV_SY@ + @PI_Y@, (@PIC0_X@ & 63) * 2, @PIC0_Y@ & 255, 2 * @PIC_W@, @CD_H@, CLUT(@CDX@, @CDY@));
+    b_mode(TP(@PIC0_X@, @PIC0_Y@, 1, 0));
+  }
+  b_tile(@PV_SX@ + @PI_X@, @PV_SY@ + @PI_Y@, @PI_W@, @PI_H@, 0x60, 0);                          /* black inside */
+  b_sprt(256, 0, 0, @RAYS_Y@ & 255, 64, 240, CLUT(@CLUT_X@, @CLUT_Y@ + 2)); b_mode(TP(@RAYS_X@ + 64, @RAYS_Y@, 0, 0));
+  b_sprt(0, 0, 0, @RAYS_Y@ & 255, 256, 240, CLUT(@CLUT_X@, @CLUT_Y@ + 2)); b_mode(TP(@RAYS_X@, @RAYS_Y@, 0, 0));
+  b_tile(0, 0, 320, 240, 0x60, 0);                                   /* added last = drawn first: black */
+  render_rest();
+  yield_(1);
+}
+static void b_clut(const BHdr *h, u32 sat, u32 k)                    /* the CD's CLUTs of step k */
+{
+  static s16 r[4] = {@CDX@, @CDY@, 256, 2};
+  load_image((void *)r, BUF + h->cd + 1024 * (32 * sat + k));
+}
+static void b_pic(const BHdr *h, u32 row, u32 sat, u32 ene, u32 k)  /* upload the highlighted row's picture */
+{
+  const BLoad *l = (const BLoad *)(BUF + h->load) + h->nload - h->npic + (row ? 2 * ene : 4 + sat);
+  load_image((void *)l, BUF + l->off);
+  if (row) load_image((void *)(l + 1), BUF + l[1].off); else b_clut(h, sat, k);
+}
+void boot_screen(void)
+{
+  const BHdr *h = (const BHdr *)BUF;
+  u32 n, k, fk = 0, sat = G_, ene = MUS[@E@], row = 0, step = 0, ph = 0, cs = 0, ck = 0;
+  file_load(((u32)boot_vfe - @FILETAB@ + 11) / 12, BUF);
+  while (!load_done()) yield_(1);
+  for (k = 0; k < h->nload - h->npic; k++) load_image((void *)((const BLoad *)(BUF + h->load) + k), BUF + ((const BLoad *)(BUF + h->load) + k)->off);
+  b_pic(h, row, sat, ene, ck);
+  for (n = 0; ; n++) {
+    u32 key = PAD_NEW;
+    if (n >= @WAIT@ && (key & 0x800)) break;                          /* Start only */
+    if (key & (0x1000 | 0x4000)) { row ^= 1; b_pic(h, row, sat, ene, ck); sound_centered(@S_ROW@, 0); ph = 0; }  /* Up / Down */
+    else if (key & (0x8000 | 0x2000)) {                                /* Left / Right */
+      if (row) ene ^= 1; else sat ^= 1;
+      b_pic(h, row, sat, ene, ck); sound_centered(@S_VAL@, 0); ph = 0;
+    }
+    if (++cs >= @CD_STEP@) { cs = 0; ck = (ck + 1) & 31; b_clut(h, sat, ck); }   /* the CD turns one step */
+    if (++step >= @RAY_STEP@) {                                        /* the rays' palette cycle */
+      static s16 r[4] = {@CLUT_X@, @CLUT_Y@ + 2, 16, 1};
+      step = 0; if (++fk >= 14) fk = 0;
+      load_image((void *)r, BUF + h->frames + 32 * fk);
+    }
+    b_draw(h, sat, ene, row, (ph < @BLINK@) | (n % (2 * @PBLINK@) < @PBLINK@) << 1, 0);
+    if (++ph >= 2 * @BLINK@) ph = 0;
+  }
+  sound_centered(@S_OK@, 0);
+  G_ = sat; MUS[@E@] = ene;
+  for (n = 1; n <= @FADE@; n++) b_draw(h, sat, ene, row, 2, 255 * n / @FADE@);
+  while (PAD_HELD) b_draw(h, sat, ene, row, 2, 255);
+  b_draw(h, sat, ene, row, 2, 255);
+}
 """
 # DEMO.BIN grows past its 9-sector slot with the ticker inside it; it moves to a slot of this many sectors in the free
 # area, with room left for a test image's own additions.
-PSX_DEMO_SLOT_M8K = 12
+PSX_DEMO_SLOT_M8K = 13
+M8K_BOOT_WAIT, M8K_BOOT_BLINK, M8K_BOOT_RAY_STEP = 30, 36, 3   # frames: before Start counts; arrows shown / hidden; per ray palette step
+M8K_BOOT_PRESS_BLINK = 60             # frames PRESS START TO EXIT is shown / hidden (1 s / 1 s; shown through the fade)
+M8K_BOOT_CD_STEP = 3                     # frames per step of the MUSIC picture's CD (32 steps: one turn in 1.6 s)
+M8K_BOOT_FADE = 30                       # the fade to black, frames
+M8K_BOOT_SOUNDS = (0x14, 0x0E, 0x43)   # PCOMMON: row, value, Start
 
 @_memo
 def m8k_images():
@@ -5349,48 +8439,78 @@ def m8k_images():
     h = m8k_hint(); hpx = len(h[0]); hhw = (hpx + 3) // 4
     return ps, wp, sa, ws, m8k_4bpp(h, hhw), hpx, hhw
 
-def m8k_overlay(ent_ps, ent_sat, workdir=None, base=M8K_BASE):
-    """The ticker code (bytes, symbols), linked at `base`; ent_ps / ent_sat = (LBA, size) of music 5's file."""
+def m8k_overlay(mus_apply, workdir=None, base=M8K_BASE):
+    """The ticker and boot-screen code (bytes, symbols), linked at `base`; mus_apply = the resident routine's address."""
     ps, wp, sa, ws, hint, hpx, hhw = m8k_images()
     src = M8K_C
-    for k, v in dict(ENTRY_=f'{PSX_FILETAB + 12 * PSX_TENGU_FILE:#x}', PRIMS_=f'{M8K_PRIMS:#x}', HINT_HW_=str(hhw), HINT_H_=str(len(m8k_hint())),
-                     SPAN_L_='{' + ','.join(str(l) for l, r in M8K_SPANS) + '}', SPAN_R_='{' + ','.join(str(r) for l, r in M8K_SPANS) + '}',
-                     INK_=f'{M8K_INK:#x}', HINT_CLUT_='{' + ','.join(f'{c:#x}' for c in M8K_HINT_CLUT) + '}', TENGU_=str(M8K_TENGU),
+    V, A = BOOT_VRAM, BOOT_AT
+    c = lambda xs: '{' + ','.join(str(x) for x in xs) + '}'
+    for k, v in dict(PRIMS_=f'{M8K_PRIMS:#x}', HINT_HW_=str(hhw), HINT_H_=str(len(m8k_hint())),
+                     SPAN_L_=c(l for l, r in M8K_SPANS), SPAN_R_=c(r for l, r in M8K_SPANS),
+                     INK_=f'{M8K_INK:#x}', HINT_CLUT_='{' + ','.join(f'{x:#x}' for x in M8K_HINT_CLUT) + '}',
                      SELECT_=f'{M8K_SELECT:#x}', SOUND_=f'{M8K_SOUND:#x}', PX_SAT_=str(ws), PX_PS_=str(wp), GAP_=str(M8K_TICK_GAP),
                      BLINK_ON_=str(M8K_BLINK[0]), BLINK_OFF_=str(M8K_BLINK[1]), HINT_Y_=str(M8K_HINT_XY[1]),
-                     HINT_X_=str(M8K_HINT_XY[0]), HINT_PX_=str(hpx)).items():
+                     HINT_X_=str(M8K_HINT_XY[0]), HINT_PX_=str(hpx), MUS_=f'{MUS_DATA:#x}', G_=str(MUS_G), OV_=str(MUS_OV),
+                     LEVELS_=f'{sum(1 << c_ for c_ in MUS_LEVELS):#x}u', BUF_=f'{BOOT_BUF:#x}', FILETAB_=f'{PSX_FILETAB:#x}u',
+                     E_=str(ENE_E), WAIT_=str(M8K_BOOT_WAIT), BLINK_=str(M8K_BOOT_BLINK), PBLINK_=str(M8K_BOOT_PRESS_BLINK), RAY_STEP_=str(M8K_BOOT_RAY_STEP),
+                     FADE_=str(M8K_BOOT_FADE), S_ROW_=f'{M8K_BOOT_SOUNDS[0]:#x}',
+                     S_VAL_=f'{M8K_BOOT_SOUNDS[1]:#x}', S_OK_=f'{M8K_BOOT_SOUNDS[2]:#x}', VER_U_=str(BOOT_VER['u']), CLUT_X_=str(V['clut']), CLUT_Y_=str(V['clut_y']),
+                     FONT_X_=str(V['font'][0]), FONT_Y_=str(V['font'][1]), BOX_X_=str(V['box'][0]), BOX_Y_=str(V['box'][1]),
+                     BOX_SX_=str(A['box'][0]), BOX_SY_=str(A['box'][1]), BOX_W_=str(BOOT_BOX[0]), BOX_H_=str(BOOT_BOX[1]),
+                     BOX_DH_=str(BOOT_BOX_DRAW_H), HB_SX_=str(A['help'][0]), HB_SY_=str(A['help'][1]), HB_W_=str(A['help'][2]), HB_H_=str(A['help'][3]),
+                     HELP_BOX_=_boot_help_c(), HTC_X_=str(V['help_text_clut'][0]), HTC_Y_=str(V['help_text_clut'][1]),
+                     HT_SX_=str(A['help_text'][0]), HT_SY_=str(A['help_text'][1]), HT_X_=str(V['help_text'][0][0]),
+                     HT_Y_=str(V['help_text'][0][1]), HT_RH_=str(BOOT_HELP['line'] * BOOT_HELP['rows']),
+                     HT2_X_=str(V['help_text'][1][0]), HT2_Y_=str(V['help_text'][1][1]), HT2_W_=str((BOOT_HELP['w'] + 7) // 4 * 4 - 256),
+                     RAYS_X_=str(V['rays'][0]), RAYS_Y_=str(V['rays'][1]),
+                     TI_SX_=str((321 - boot_title()[1]) // 2), TI_SY_=str(BOOT_TITLE['y']), TI_W_=str(boot_title()[1]),
+                     TI_Y_=str(V['title'][1]), PV_SX_=str(A['pv'][0]), PV_SY_=str(A['pv'][1]), PV_W_=str(BOOT_PV['size'][0]),
+                     PV_H_=str(BOOT_PV['size'][1]), PA_X_=str(V['pv'][0][0]), PA_Y_=str(V['pv'][0][1]), PB_X_=str(V['pv'][1][0]),
+                     PB_Y_=str(V['pv'][1][1]), PI_X_=str(boot_pv()[2][0]), PI_Y_=str(boot_pv()[2][1]), PI_W_=str(boot_pv()[2][2]),
+                     PI_H_=str(boot_pv()[2][3]), PIC_W_=str(ENE_PIC['size'] // 2), PIC_H_=str(ENE_PIC['size']),
+                     PIC0_X_=str(V['pic'][0][0]), PIC0_Y_=str(V['pic'][0][1]), PIC1_X_=str(V['pic'][1][0]),
+                     PIC1_Y_=str(V['pic'][1][1]), CDX_=str(V['cd_clut'][0]), CDY_=str(V['cd_clut'][1]),
+                     CD_H_=str(CD_PIC['size'] // 2), CD_STEP_=str(M8K_BOOT_CD_STEP)).items():
         src = src.replace('@' + k[:-1] + '@', v)
     assert '@' not in src
     data, sy = m7_compile([('ticker.c', src)], 'ticker', base,
-                          dict(render_rest=0x800F96C0, add_prim=0x800D313C, load_image=0x800D3E84, sound_centred=0x800FD100),
+                          dict(render_rest=0x800F96C0, add_prim=0x800D313C, load_image=0x800D3E84, sound_centered=0x800FD100,
+                               yield_=PSX_YIELD, mus_apply=mus_apply, file_load=0x800FB7A4, load_done=PSX_LOAD_DONE),
                           'tk_frame', workdir and os.path.join(workdir, 'm8k_ticker'))
     assert sy['tk_frame'] == base and base + len(data) <= M8K_PRIMS, 'ticker overlay'
     out = bytearray(data)
     def put(sym, words, fmt):
         o = sy[sym] - base; b = struct.pack(f'<{len(words)}{fmt}', *words); out[o:o + len(b)] = b
-    put('ent_ps', ent_ps, 'I'); put('ent_sat', ent_sat, 'I')
-    put('img_ps', ps, 'H'); put('img_sat', sa, 'H'); put('img_hint', hint, 'H')
+    put('img_ps', ps, 'H'); put('img_sat', sa, 'H'); put('img_hint', hint, 'H'); put('boot_vfe', [0] * 6, 'I')
     return bytes(out), sy
 
-def m8k_demo_tail(demo_len, ent_ps, bank, workdir=None):
-    """What M8t4 appends to DEMO.BIN (`demo_len` bytes so far): padding, then the ticker code linked where it lands.
-    ent_ps / bank = (LBA, size) of music 5's file on the user's disc / of the converted bank. Returns (bytes, info)."""
+def m8k_demo_tail(demo_len, workdir=None):
+    """What M8t4 appends to DEMO.BIN (`demo_len` bytes so far): padding, then the ticker and boot-screen code linked
+    where it lands (it calls the resident mus_apply). Returns (bytes, info)."""
     out = bytes(-demo_len % 16)
     base = Psx.OVL_BASE + demo_len + len(out)
-    ovl, sy = m8k_overlay(ent_ps, bank, workdir, base)
-    return out + ovl, dict(tk_frame=base, tk_ovl_size=len(ovl))
+    ovl, sy = m8k_overlay(resident_block(workdir)[1]['mus_apply'], workdir, base)
+    vf = (sy['boot_vfe'] - PSX_FILETAB + 11) // 12                 # the boot data's virtual file entry (inside boot_vfe)
+    return out + ovl, dict(tk_frame=base, tk_ovl_size=len(ovl), boot_screen=sy['boot_screen'], boot_vf=vf,
+                           boot_vf_off=len(out) + PSX_FILETAB + 12 * vf - base)
 
-def patch_m8_ticker(disc, lba, bank, workdir=None):
-    """M8t4: the ticker code appended to DEMO.BIN (patch_m7a's, disc.m7_demo; after the M7 code; bank = (LBA, size) of
-    the converted Tengu Man bank), DEMO.BIN written to a PSX_DEMO_SLOT_M8K-sector slot at the free sectors at `lba` (file-table entry 8 and its
-    ISO record), the stage-select render call repointed to tk_frame. The init's stream of file 0x72 stays the game's."""
+def patch_m8_ticker(disc, lba, workdir=None):
+    """M8t4 / item 11: the ticker and boot-screen code appended to DEMO.BIN (patch_m7a's, disc.m7_demo; after the M7
+    code), DEMO.BIN written to a PSX_DEMO_SLOT_M8K-sector slot at the free sectors at `lba` (file-table entry 8 and its
+    ISO record), the stage-select render call repointed to tk_frame. The init's stream of file 0x72 stays the game's.
+    The boot screen's data (boot_data()) follows the slot; DEMO.BIN's virtual entry
+    boot_vf points at it."""
     rd = lambda a: disc.exe_words(a, 1)[0]
     assert fp(rd(M8K_INIT_CALL)) == M8K_INIT_FP and fp(rd(M8K_RENDER_CALL)) == M8K_RENDER_FP, 'stage-select calls'
-    e28 = disc.file_entry(PSX_TENGU_FILE)
     e = disc.file_entry(PSX_DEMO_FILE)
     demo = disc.m7_demo                          # DEMO.BIN as patch_m7a built it (not written to the original slot)
-    tail, info = m8k_demo_tail(len(demo), e28[:2], bank, workdir)
+    tail, info = m8k_demo_tail(len(demo), workdir)
+    bdata, binfo = boot_data()
+    blba = lba + PSX_DEMO_SLOT_M8K
+    o = len(demo) + info['boot_vf_off']
     demo = demo + tail
+    assert demo[o:o + 12] == bytes(12)
+    demo = demo[:o] + struct.pack('<3I', blba, len(bdata), 0) + demo[o + 12:]
     slot = PSX_DEMO_SLOT_M8K * 2048
     assert len(demo) <= slot, f'DEMO.BIN grows to {len(demo):#x}'
     nsec = place_file(disc, lba, demo + bytes(slot - len(demo)))
@@ -5399,12 +8519,13 @@ def patch_m8_ticker(disc, lba, bank, workdir=None):
     assert ext == e[0]
     disc.write(rl, ro + 2, struct.pack('<I', lba) + struct.pack('>I', lba) + struct.pack('<I', len(demo)) + struct.pack('>I', len(demo)))
     disc.exe_write_words(M8K_RENDER_CALL, [3 << 26 | (info['tk_frame'] >> 2) & 0x3FFFFFF])
-    info.update(demo_lba=lba, tk_sectors=nsec, tk_demo_size=len(demo))
+    bsec = place_file(disc, blba, bdata)
+    info.update(demo_lba=lba, tk_sectors=nsec + bsec, tk_demo_size=len(demo), boot_lba=blba, **binfo)
     return info
 
 def sat_ill_image(n):
-    """Official illustration n (BONUS/ILLnn.PAC): (256 BGR555 colours, 256x256 index array). Chunk 9 = 1024-colour CRAM
-    image whose bank 2 (entries 512-767) holds the picture's colours; chunk 0x102 = 256 characters of 16x16 8-bpp pixels
+    """Official illustration n (BONUS/ILLnn.PAC): (256 BGR555 colors, 256x256 index array). Chunk 9 = 1024-color CRAM
+    image whose bank 2 (entries 512-767) holds the picture's colors; chunk 0x102 = 256 characters of 16x16 8-bpp pixels
     (linear, 16 bytes per row) in a 16 x 16 grid."""
     import numpy as np
     ch = {t: b for t, o, b in unpac(os.path.join(SAT_FILES, 'BONUS', f'ILL{n:02d}.PAC'))}
@@ -5427,6 +8548,47 @@ M7_BONUS_BASE = 0x801E4690           # bonus overlay, loaded by the title hook a
                                      # (patch_music_hook, one vf0 for every overlay) stay free: the sound test plays music
                                      # 0x47 / 0x49 (PBGM47 / PBGM49) through them; bonus_main copies them there
 M7E_MUSIC_VF = 0x801E4658            # = PSX_FILETAB + 12 * (vf0 + 0x46); entries for music 0x46-0x49 (checked in patch_m7a)
+
+# ---- Wood Man's / Cut Man's appear jingle (music 0x46 / 0x48) follows the level's music choice (README item 11): both
+# stage overlays hold BGM_VF_N entries at M7E_MUSIC_VF (music 0x46-0x49, then 0x46 PSX / Saturn, 0x48 PSX / Saturn)
+# and bgm_sel right after them; the two ports' play_bgm calls go to bgm_sel, which copies the version the level's
+# other music uses (the file-table entry of Stage Boss Appear's music: a converted Saturn bank or the PSX file) into
+# the 0x46 / 0x48 entry before play_bgm. The Bonus Mode overlay (above the first four entries) never plays them.
+BGM_VF_N = 8
+BGM_SEL = (M7E_MUSIC_VF + 12 * BGM_VF_N + 15) & ~15   # .text is 16-aligned
+SAT_PLAY_BGM = 0x0600C610            # Saturn play_bgm (helper map: PSX_PLAY_BGM)
+for _spec in (WOOD_SPEC, CUT_SPEC): _spec['helper_addr'] = {SAT_PLAY_BGM: BGM_SEL}
+BGM_SEL_C = r"""
+typedef unsigned char u8; typedef unsigned int u32;
+#define VF      ((volatile u32 *)VF_)           /* music 0x46-0x49, then 0x46 PSX / Saturn, 0x48 PSX / Saturn (LBA, size, type) */
+#define REF     (*(volatile u32 *)REF_)         /* LBA in the file-table entry of Stage Boss Appear's music (item 11 sets it) */
+#define SATBASE (*(volatile u32 *)SATBASE_)     /* item 11: first LBA of the converted Saturn banks */
+#define BANK    (*(volatile u8 *)BANK_)         /* loaded music number (0xFF = none) */
+u32 bgm_sel(u32 n, u32 b, u32 c, u32 d)
+{
+  if (n == N0_ || n == N0_ + 2) {
+    volatile u32 *e = VF + 3 * (n - N0_), *s = VF + 12 + 3 * (n - N0_ + (REF >= SATBASE));
+    if (e[0] != s[0]) { e[0] = s[0]; e[1] = s[1]; e[2] = s[2]; if (BANK == n) BANK = 0xFF; }
+  }
+  return ((u32 (*)(u32, u32, u32, u32))PLAY_)(n, b, c, d);
+}
+"""
+
+def bgm_sel_blob(workdir=None):
+    """bgm_sel's code, linked at BGM_SEL (appended to both stage overlays after their music entries)."""
+    import tempfile
+    ref = [n for n, f in sat_music_numbers().items() if f == APPEAR_TUNE_BANK]
+    assert len(ref) == 1
+    src = BGM_SEL_C
+    for k, v in dict(VF_=f'{M7E_MUSIC_VF:#x}', REF_=f'{PSX_FILETAB + 12 * (0x17 + ref[0]):#x}', N0_=f'{PSX_BGM_FIRST_NEW:#x}',
+                     SATBASE_=f'{MUS_DATA + MUS_SATBASE:#x}', BANK_=f'{PSX_BANK_NUM:#x}', PLAY_=f'{PSX_PLAY_BGM:#x}').items():
+        src = src.replace(k, v)
+    wd = os.path.join(workdir, 'bgm_sel') if workdir else tempfile.mkdtemp(prefix='mm8bgm_')
+    os.makedirs(wd, exist_ok=True)
+    path = os.path.join(wd, 'bgm_sel.c'); open(path, 'w').write(src)
+    data, sy = compile_c([path], BGM_SEL, {}, workdir=wd)
+    assert sy['bgm_sel'] == BGM_SEL and not check_r3000(data, BGM_SEL), 'bgm_sel'
+    return data
 PSX_TITLE_RECS, PSX_TITLE_CURPOS, PSX_TITLE_GROUPS = 0x801527C4, 0x801527B4, 0x80137968
 SAT_TITLE_RECS, SAT_TITLE_CURPOS = 0x295714, 0x295704       # the same tables on the Saturn (P4 0x0B = 0x26C564)
 M7_TITLE_CODE = [                    # (address, fingerprint of the original word, change): the menu gets a 4th item
@@ -5513,6 +8675,7 @@ def sat_title_records(first=0, n=21):
     return [struct.unpack('>BBBBhh', sat.raw(SAT_TITLE_RECS + 8 * v, 8)) for v in range(first, first + n)]
 
 def m7_compile(src_text, name, base, symbols, entry, workdir=None):
+    """Compile C sources for the stage 7 port at base with the given symbols and entry, checking for illegal instructions."""
     import tempfile
     wd = workdir or tempfile.mkdtemp(prefix='mm8m7_')
     os.makedirs(wd, exist_ok=True)
@@ -5700,8 +8863,8 @@ M7B_MEM = [(0x0602FEF0, 0x0602FF80, 0x801D2914, 'BG layer structs 0-2 (camera)')
 # bss), the Saturn-format pad words, the VDP2 register shadow (display enable bit; no PSX counterpart needed: the
 # screen is faded out whenever the code touches it).
 M7B_RAM = [(0x002C2DF4, 0x002C2E20, 'menu/illustration state blocks'), (0x0602DA40, 0x0602DA4C, 'Saturn pad words'),
-           (0x060673B4, 0x060674C4, 'VDP2 register shadow (M7c: sprite colour calculation read by h_06010ca8)'),
-           (0x0602D91C, 0x0602D920, 'colour offset enable'),
+           (0x060673B4, 0x060674C4, 'VDP2 register shadow (M7c: sprite color calculation read by h_06010ca8)'),
+           (0x0602D91C, 0x0602D920, 'color offset enable'),
            (0x0602FEED, 0x0602FEF0, 'VDP update flags next to the palette dirty flag (Saturn only; M7c)'),
            (0x0605F070, 0x0605F080, 'PAC dest-table pointers (M7c: the glue loads ILL files itself)'),
            (0x0602C3B0, 0x0602C460, 'Saturn PAC dest tables (only their addresses are stored, M7c)'),
@@ -5794,7 +8957,7 @@ extern void psx_vab_close(s32);                     /* 0x800C699C */
 extern void psx_se_release(void);                   /* 0x800FD240: wait for bank sounds (ID >= 0x50) on voices 0x10-0x17 to end */
 extern void psx_c0bf8(u32, u32);                    /* 0x800C0BF8: called by play_bgm before a bank load, same arguments */
 extern void psx_bgm_async(u32);                     /* 0x800FCB80: play_bgm, async (task 1 opens and starts the song) */
-extern void psx_sound(u32, u32);                    /* 0x800FD100: play sound centred */
+extern void psx_sound(u32, u32);                    /* 0x800FD100: play sound centered */
 extern void psx_task_start(u32, void (*)(void));    /* 0x800F7E08 */
 extern void psx_task_exit(void);                    /* 0x800F7F00: end the calling task */
 #define SEQ_HANDLE (*(volatile s16 *)0x80170548)    /* open sequence, 0xFF = none */
@@ -5853,7 +9016,7 @@ __attribute__((noinline, noipa)) u32 h_06017804(u32 p, u32 b, u32 c, u32 d) { *(
 __attribute__((noinline, noipa)) u32 h_060171c0(u32 a, u32 b, u32 c, u32 d) { return 0; }
 __attribute__((noinline, noipa)) u32 h_06017ab8(u32 a, u32 b, u32 c, u32 d) { return 0; }
 /* Saturn 0x0600BEB6(0, id, 16) + 0x0600BC8C() = queue and send "play sound id" (exactly Saturn 0x0600C358, play sound
-   centred = PSX 0x800FD100); used by the player for the two COMMON voice entries. */
+   centered = PSX 0x800FD100); used by the player for the two COMMON voice entries. */
 __attribute__((noinline, noipa)) u32 h_0600beb6(u32 a, u32 id, u32 c, u32 d) { psx_sound(id & 0xFFFF, 0); return 0; }
 __attribute__((noinline, noipa)) u32 h_0600bc8c(u32 a, u32 b, u32 c, u32 d) { return 0; }
 /* Saturn 0x0600C610(n) = play_bgm, ignored while a load is busy; PSX 0x800FCB80 has no such check (the game never asks
@@ -5891,7 +9054,7 @@ __attribute__((noinline, noipa)) u32 h_0600c85e(u32 bank, u32 snd, u32 c, u32 d)
   BANK_NUM = bank; BANK_ID = bank + 1;
   psx_vab_close(*(volatile s16 *)0x801C3358);
   *(volatile u32 *)0x8016D294 = 0x801378BC;
-  psx_stream(((volatile u32 *)0x80137714)[bank]);
+  psx_stream(bank < BGM_FIRST_NEW_ ? 0x17 + bank : ((volatile u32 *)0x80137714)[bank]);   /* never taken: the US voice-test list has no bank at or above BGM_FIRST_NEW_; that address is now MUS_DATA */
   SND_BUSY = 1;
   psx_task_start(1, voice_bank_task);
   return 0;
@@ -6016,16 +9179,16 @@ static void ft4(u32 *p, u32 rgb, u32 x, u32 y, u32 w, u32 h, u32 clut, u32 tpage
   p[8] = (y + h) << 16 | (x + w); p[9] = h << 8 | w;
 }
 /* Saturn 0x06010CA8 = PSX 0x800F88FC (sprite render), plus two things the Saturn's VDPs do for free:
-   1. Fades. The Saturn keeps its colour offset at black after a fade-out until the next fade-in runs. The PSX fade task
+   1. Fades. The Saturn keeps its color offset at black after a fade-out until the next fade-in runs. The PSX fade task
       draws its darkening quads only while it runs (0x8015D226 busy), so a frame drawn after a finished fade-out, or in
       the frame a fade-in is requested (the task starts one frame later), showed at full brightness (M7c test: the screen
       flashed entering / leaving the illustrations; the menu requests the next fade-in while the screen is black). Such
       frames get an opaque black tile in the fade's own OT entry (*0x80170334 + 0x94).
-   2. The picture swap (illustrations): sprite colour calculation CCCTL (VDP2 shadow +0xEC) bit 6, ratio r = CCRSA (+0x100)
+   2. The picture swap (illustrations): sprite color calculation CCCTL (VDP2 shadow +0xEC) bit 6, ratio r = CCRSA (+0x100)
       = picture weight a = (31 - r)/32 against the background (0x27BAEE, 16 frames each way). The PSX has no blend ratio,
       so: n black half-transparent quads over the card (mode 0: background x 1/2 each), n the largest with 2^-n >= 1 - a,
-      one subtractive quad of the background's mean colour x (2^-n - (1 - a)) (mode 2; background mean (204, 113, 32)
-      measured in Mednafen under the card area, std about 20), then the picture's own pieces additive (mode 1) at colour a.
+      one subtractive quad of the background's mean color x (2^-n - (1 - a)) (mode 2; background mean (204, 113, 32)
+      measured in Mednafen under the card area, std about 20), then the picture's own pieces additive (mode 1) at color a.
       Background weight is then exactly 1 - a in its mean (its texture contrast is 2^-n), the picture weight exactly a.
       The quads use the picture's texture page with the all-black / all-white CLUTs and go to the head of the OT entry
       holding the picture's pieces (found by walking the OT entries of this frame's draw struct *0x80170334; Mednafen
@@ -6081,7 +9244,7 @@ __attribute__((noinline, noipa)) u32 h_06010ca8(u32 a, u32 b, u32 c, u32 d)
   {
     const u8 *cd = ill_card[ill_shown];
     u32 x = minx + cd[0], y = miny + cd[1], ww = cd[2] - cd[0] + 1, hh = cd[3] - cd[1] + 1, i = 0;
-    if (kq) {                                        /* white CLUT, colour = mean x kq/32 (5-bit: 248 x m / 128) */
+    if (kq) {                                        /* white CLUT, color = mean x kq/32 (5-bit: 248 x m / 128) */
       u32 cr = kq * 204 / 62, cg = kq * 113 / 62, cb = kq * 32 / 62;
       ft4(prims[db][i], cb << 16 | cg << 8 | cr, x, y, ww, hh, (511 << 6) | (704 >> 4), 0x88 | 0x40);
       psx_add_prim(ot, prims[db][i]); i++;
@@ -6097,7 +9260,7 @@ __attribute__((noinline, noipa)) u32 h_002761dc(u32 a, u32 b, u32 c, u32 d) { bo
 extern void bonus_menu(u32);
 extern void psx_stop_bgm(void);
 extern char bonus_music_vf[];                       /* linker symbol: address of the music entries in this overlay's file */
-extern u32 st_anim[];                                /* M8t5: the sound test's name animation (33 steps, generated) */
+extern u32 st_anim[];                                /* M8t5: the sound test's name animation (one step per entry, generated) */
 void bonus_main(void)
 {
   u32 k;
@@ -6130,7 +9293,7 @@ def m8s_glue_pairs(glue, sn):
     for k, v in dict(ST_N_=str(len(ents)), ST_SAT_='{' + ','.join(str(i) for i, m, v in ents) + '}',
                      ST_MUS_='{' + ','.join(str(m) for i, m, v in ents) + '}', ST_NSW_=str(len(fes)),
                      ST_FE_='{' + ','.join(f'{fe(m):#x}' for m in fes) + '}', FILETAB_=f'{PSX_FILETAB:#x}',
-                     PSX_MOVIE_TABLE_=f'{PSX_MOVIE_TABLE:#x}').items():
+                     PSX_MOVIE_TABLE_=f'{PSX_MOVIE_TABLE:#x}', BGM_FIRST_NEW_=f'{PSX_BGM_FIRST_NEW:#x}').items():
         glue = glue.replace(k, v)
     return glue
 
@@ -6141,7 +9304,7 @@ M7B_GLUE_SYMS = dict(psx_yield=0x800F7ECC, psx_stream=0x800FB9C0, psx_load_done=
                      psx_seq_close=0x800C5A44, psx_vab_close=0x800C699C, psx_se_release=0x800FD240, psx_c0bf8=0x800C0BF8,
                      psx_bgm_async=0x800FCB80, psx_sound=0x800FD100, psx_task_start=0x800F7E08, psx_task_exit=0x800F7F00)
 M7B_CUSTOM = (0x06008160, 0x00210DA4, 0x0027B3D2, 0x0027B1C0, 0x0027B0F8, 0x0027B440, 0x002761DC, 0x06017FFC,
-              # M7c: Saturn system functions of the illustration viewer, and the sprite render with the picture's colour calc
+              # M7c: Saturn system functions of the illustration viewer, and the sprite render with the picture's color calc
               0x060099B0, 0x0600A6C8, 0x0600A760, 0x0600A928, 0x0600A646, 0x0600B50C, 0x0600B54C, 0x0600A204, 0x0600E0A8,
               0x06010CA8, 0x0027BB28, 0x0027BA94,
               0x06012E70,   # fade request (M7c fix: no full-brightness frame between a finished fade and the next)
@@ -6166,6 +9329,7 @@ class BonusPort(BossPort):
     """BossPort for the bonus menu: several Saturn data regions (concatenated into sat_data, non-const), pointer tables
     (sat_ptrs, PSX addresses), Saturn-only variables (bonus_ram) and same-layout RAM blocks (M7B_MEM), any access size."""
     def __init__(self, spec):
+        """Set up the bonus-mode port: data regions, pointer tables and RAM areas with their packed offsets."""
         BossPort.__init__(self, dict(spec, data=(0, 0)))
         self.regions, off = [], 0
         for lo, hi in spec['regions']: self.regions.append((lo, hi, off)); off += (hi - lo + 3) & ~3
@@ -6180,6 +9344,7 @@ class BonusPort(BossPort):
         self.custom = {a: '' for a in spec['custom']}
         self.raw_values = set(spec.get('raw_values', ()))
     def _sym(self, v):
+        """C expression for a Saturn address in a pointer table, data region, RAM area or memory region; None if unmapped."""
         for t, e, off in self.ptrs:
             if t <= v < e: return f'((u32)sat_ptrs + {off + v - t:#x})'
         for lo, hi, off in self.regions:
@@ -6190,6 +9355,7 @@ class BonusPort(BossPort):
             if lo <= v < hi: return f'{p + v - lo:#x}'
         return None
     def region_of(self, v):
+        """Return (kind, index) of the mapped region containing a Saturn address, or None."""
         for k, (t, e, off) in enumerate(self.ptrs):
             if t <= v < e: return ('p', k)
         for k, (lo, hi, off) in enumerate(self.regions):
@@ -6200,17 +9366,21 @@ class BonusPort(BossPort):
             if lo <= v < hi: return ('m', k)
         return None
     def value(self, v, a):
+        """Translate a Saturn constant to C, using the bonus-mode regions before the boss rules."""
         if v in self.raw_values: return f'{v:#x} /* Saturn address kept: decoded by the glue */'
         r = self._sym(v) if _addr_like(v) or 0x26000000 <= v < 0x26100000 else None
         return r if r is not None else BossPort.value(self, v, a)
     def const_addr(self, sat, size, kind, a):
+        """C expression for a constant address, using the bonus-mode regions before the boss rules."""
         r = self._sym(sat)
         return r if r is not None else BossPort.const_addr(self, sat, size, kind, a)
     def cx_addr(self, B, sat, size, kind, a, expr, disp):
+        """C expression for an indexed access; allowed when base and target are in the same mapped region."""
         rb, rs = self.region_of(B), self.region_of(sat)
         if rb is not None and rb == rs: return f'({expr} + ({disp}))'
         return BossPort.cx_addr(self, B, sat, size, kind, a, expr, disp)
     def helper(self, sat, a):
+        """C name of a helper, preferring custom helpers over the mapped PSX ones."""
         if sat in self.custom: self.used_custom.add(sat); return f'h_{sat:08x}'
         return BossPort.helper(self, sat, a)
 
@@ -6306,7 +9476,7 @@ M8S_GLYPHS = {'(': ('....77..', '...77...', '..77....', '..77....', '..77....', 
               ')': ('..77....', '...77...', '....77..', '....77..', '....77..', '....77..', '....77..', '....77..', '....77..',
                     '...77...', '..77....'),
               'X': ('77....77', '672..276', '573..375', '25733752', '.257752.', '..2772..', '.257752.', '25733752', '573..375',
-                    '672..276', '77....77')}       # rows 5-15 of the 16 x 16 tile (the letters' rows), colours as the font's
+                    '672..276', '77....77')}       # rows 5-15 of the 16 x 16 tile (the letters' rows), colors as the font's
                                                    # (7 white, 2-6 its edge shades); X = the font's Y diagonals mirrored
 M8S_WORD_GAP, M8S_STEP = 14, 8                      # piece x step between words / letters in the existing names
 
@@ -6414,6 +9584,7 @@ def m8s_patch_st(csrc, last):
     return csrc[:s] + body.replace(old, 'L_27b1aa:\n  r6 = 0x%x;' % last) + csrc[e:]
 
 def m8s_frames(c56):
+    """Decode the animation frames of the stage 8 sprite set from chunks 5 and 6 into per-frame part lists."""
     c5, c6 = c56; fo = struct.unpack_from('<I', c6, 4 * M8S_SET)[0]; out = {}
     s8 = lambda v: v - 256 if v > 127 else v
     first = struct.unpack_from('<HH', c5, fo)[1]
@@ -6435,7 +9606,7 @@ M7B_BONUS_LIMIT = 0x801F4000                # LETTER palettes are reserved from 
 def front_pac_sat_to_psx(t, b):
     """One chunk of a Saturn front-end PAC (LABO / SLABO layout) -> PSX. Checked on LABO.PAC (verify): chunks 0-8, 0x12,
     0x100, 0x102, 0x103 reproduce the PSX file byte for byte; 0x101 in 745 of 768 tiles (PSX-edited glyphs); chunk 9 in
-    colours (the PSX set STP on a few LABO sprite palettes). STP: background palettes (>= 0x40) on every non-zero colour,
+    colors (the PSX set STP on a few LABO sprite palettes). STP: background palettes (>= 0x40) on every non-zero color,
     sprite palettes clear (the stage rule)."""
     if t in (0, 1, 2, 8, 0x12, 0x13, 0x14): return b
     if t == 3: return b''.join(b[i:i + 2][::-1] for i in range(0, len(b), 2))
@@ -6447,7 +9618,7 @@ def front_pac_sat_to_psx(t, b):
     if t == 9:
         a = struct.unpack('>%dH' % (len(b) // 2), b)
         return struct.pack('<%dH' % len(a), *[(v | 0x8000) if v and k // 16 >= 0x40 else v & 0x7FFF for k, v in enumerate(a)])
-    if t == 0xB:                          # palette frames: SLABO's colour schemes go to background palettes 0x40/0x41
+    if t == 0xB:                          # palette frames: SLABO's color schemes go to background palettes 0x40/0x41
         a = struct.unpack('>%dH' % (len(b) // 2), b)
         return struct.pack('<%dH' % len(a), *[(v | 0x8000) if v else 0 for v in a])
     if t in (0x100, 0x101, 0x102): return gfx_sat_to_psx(b, False)
@@ -6457,14 +9628,14 @@ def front_pac_sat_to_psx(t, b):
 # PSX button labels on the bonus screens: the menu prompt (set 0xA9 frame 0x11, "PRESS START, A OR C
 # BUTTON") becomes "PRESS START OR (x) BUTTON", the PSX title's own wording, set from SLABO's small font (0x101 tiles:
 # letters 212-240, relative to the set base 0xB00). The font's small circled-x glyph (tile 301, drawn for another palette:
-# in the text palette 3 its ring colours 8-15 are 0x0000 = transparent on the PSX) is recoloured into the blank last tile
+# in the text palette 3 its ring colors 8-15 are 0x0000 = transparent on the PSX) is recolored into the blank last tile
 # 767 (ring 15/14/12 -> 3/6/5, cross 7/8 -> 1/2: a light disc with a dark x, like the PSX title's).
 M7B_PROMPT_SET, M7B_PROMPT_FRAME, M7B_PROMPT_TEXT = 0xA9, 0x11, 'PRESS START OR @ BUTTON'
 M7B_FONT = {'P': 235, 'R': 237, 'E': 224, 'S': 238, 'T': 239, 'A': 212, 'O': 234, 'C': 214, 'B': 213, 'U': 240, 'N': 233}
 M7B_XGLYPH_SRC, M7B_XGLYPH_TILE, M7B_XGLYPH_MAP = 301, 767, {15: 3, 14: 6, 12: 5, 7: 1, 8: 2}
 
 def m7b_prompt_pieces(text=M7B_PROMPT_TEXT):
-    """Pieces (tile, x, y) of the PSX prompt line, centred where the Saturn's line is (x -120..+87 -> centre -16)."""
+    """Pieces (tile, x, y) of the PSX prompt line, centered where the Saturn's line is (x -120..+87 -> center -16)."""
     x, out = 0, []
     for c in text:
         if c == ' ': x += 8
@@ -6475,17 +9646,19 @@ def m7b_prompt_pieces(text=M7B_PROMPT_TEXT):
 
 # M7c: the button labels "A.C...CHOOSE" / "B...EXIT" (set 0xA9 frames 0x36 / 0x37 on the illustration screen, 10 / 11 on
 # the postcard screen; small label font: letters 11 px tall in tile rows 5-15, 8 px apart) get the PSX buttons from the
-# same font (x = confirm, triangle = back): tile 199 = cross, 198 = triangle (14 x 14 in rows 1-14; y -6 centres them
+# same font (x = confirm, triangle = back): tile 199 = cross, 198 = triangle (14 x 14 in rows 1-14; y -6 centers them
 # on the letters), left-aligned with the other lines at -120, then the ellipsis 221 and the word with the Saturn's gaps.
 M7C_LAB_FONT = {'C': 162, 'H': 167, 'O': 206, 'S': 178, 'E': 164, 'X': 183, 'I': 200, 'T': 179}
 def _m7c_label(btn, word):
+    """Sprite part list for a bonus-mode button label: the button icon plus one glyph per letter of the word."""
     return [(btn, -121, -6), (221, -103, -8)] + [(M7C_LAB_FONT[c], -92 + 8 * k, -8) for k, c in enumerate(word)]
 # The font's triangle (tile 198) is drawn in the label palette's mid tones 3/4/5 (the cross in white 7/8): a white copy in
-# the blank tile 766 (3, 4 -> 7, 5 -> 6) matches the letters. The glyphs' disc colours (12-15) are transparent there.
+# the blank tile 766 (3, 4 -> 7, 5 -> 6) matches the letters. The glyphs' disc colors (12-15) are transparent there.
 M7C_TRI_SRC, M7C_TRI_TILE, M7C_TRI_MAP = 198, 766, {3: 7, 4: 7, 5: 6}
 M7C_LABELS = {0x36: _m7c_label(199, 'CHOOSE'), 0x37: _m7c_label(M7C_TRI_TILE, 'EXIT'), 10: _m7c_label(199, 'CHOOSE'), 11: _m7c_label(M7C_TRI_TILE, 'EXIT')}
 
 def unpac_dict_sat_slabo():
+    """Return the Saturn SLABO.PAC chunks as a {type: bytes} dict."""
     return {t: b for t, o, b in unpac(os.path.join(SAT_FILES, 'SLABO.PAC'))}
 
 @_memo
@@ -6560,9 +9733,9 @@ def build_m7b_bonus(workdir=None, pairs=None):
                             csrc=os.path.join(wd, 'm7b_bonus.c'), bonus_menu=sy['bonus_menu'], bonus_ill=sy['bonus_ill'],
                             sat_data=sy['sat_data'], bonus_ram=sy['bonus_ram'])
 
-# ---- M7c: OFFICIAL ILLUSTRATIONS. Saturn BONUS/ILLnn.PAC = chunk 9 (1024 colours, the picture in CRAM bank 2 =
+# ---- M7c: OFFICIAL ILLUSTRATIONS. Saturn BONUS/ILLnn.PAC = chunk 9 (1024 colors, the picture in CRAM bank 2 =
 # entries 512-767) + chunk 0x102 (256 16 x 16 8-bpp characters, 16 bytes per row, in a 16 x 16 grid; set 0xA3 draws 13 x 13
-# of them). PSX file: chunk 9 as LE BGR555 (entry 512 = 0 = transparent; the other picture colours get STP so the
+# of them). PSX file: chunk 9 as LE BGR555 (entry 512 = 0 = transparent; the other picture colors get STP so the
 # viewer's semi-transparent swap applies to them; the zero entries stay zero like the Saturn's), then the 256 x 256 texture
 # (one byte per texel, 256 bytes per line) that LoadImage puts at VRAM (512, 0) as 128 x 256 halfwords: the renderer's
 # 8-bit path reads tile t of page 8 at u = (t & 15) x 16, v = t & 0xF0 (02 §Sprite renderer).
@@ -6578,6 +9751,7 @@ def m7c_card(n):
 
 @_memo
 def m7c_ill_file(n):
+    """Build the PSX illustration file for a Saturn bonus illustration: converted palette followed by the linear texture."""
     ch = {t: b for t, o, b in unpac(os.path.join(SAT_FILES, 'BONUS', f'ILL{n:02d}.PAC'))}
     assert sorted(ch) == [9, 0x102] and len(ch[9]) == 2048 and len(ch[0x102]) == 65536
     pal = list(struct.unpack('>1024H', ch[9]))
@@ -6593,7 +9767,7 @@ def m7c_ill_file(n):
 # the number (Up/Down move the box cursor), L/R change number and card at once, A/C on NO. show that card with sound
 # 0x189 or 0x18A (RNG), B or A/C on EXIT leave (sound 0x38). The card is a P4 0x41 object (variant 5, state 6 = 0x276140):
 # card k < 24 = set 0xA2 frame k, k >= 24 = set 0x98 frame k - 24, palette byte chunk8 | 0x80 (8-bit), and on each change
-# it copies LETTER palette k (0x260C0000 + 0x200 k, 256 colours) to CRAM palettes 0x20-0x2F (0x0602EECC) and sets the
+# it copies LETTER palette k (0x260C0000 + 0x200 k, 256 colors) to CRAM palettes 0x20-0x2F (0x0602EECC) and sets the
 # dirty flag. Wily's comment = a P4 0x41 object (variant 4, state 5 = 0x2760F8) showing set 0xA9 frame 0x16 + k (SLABO's
 # own font: already converted in M7b). LETTER.PAC chunk 0x100 = 8-bpp 16 x 16 characters in 64 KB blocks (256 chars in a
 # 16 x 16 grid, 224 used per block); a piece's character = sprite VRAM byte base x 128 + tile x 256 (all 30 cards decode
@@ -6638,7 +9812,7 @@ def m7d_char_vram(c):
 
 @_memo
 def m7d_letter():
-    """LETTER.PAC for the PSX: (files, spans). File 0 starts with the 30 card palettes (256 colours each, LE; entry 0 = 0
+    """LETTER.PAC for the PSX: (files, spans). File 0 starts with the 30 card palettes (256 colors each, LE; entry 0 = 0
     transparent, the rest with STP so black stays opaque, like the illustrations), then the character data; each span =
     (file, offset, x, y, w, h): the used columns of one character row of a block, 16 lines of w halfwords."""
     L = {t: b for t, o, b in unpac(os.path.join(SAT_FILES, 'LETTER.PAC'))}
@@ -6658,29 +9832,20 @@ def m7d_letter():
     files.append(bytes(cur))
     return files, spans
 
-def place_records(chunk, side):
-    """Chunk 0x0A -> [(type, variant, pool, x, y)] up to the terminator."""
-    e = '>' if side == 'sat' else '<'; out = []
-    for i in range(0, len(chunk), 8):
-        r = chunk[i:i + 8]
-        if r[3] == 0xFF: break
-        out.append((r[1], r[2], r[3]) + struct.unpack(e + 'HH', r[4:8]))
-    return out
-
 # ----------------------------------------------------------------- CLI
 
-# ----------------------------------------------------------------- release builder (M6; v0.5.0: v0.4.0 + both Tengu Man stage songs and the re-tuned Wood Man / Cut Man themes)
+# ----------------------------------------------------------------- release builder (M6)
 # The user's discs are checked against the Redump dumps, every track of both discs: each Track 1 (RELEASE_IN_MD5) and
 # the audio tracks (RELEASE_AUDIO_MD5; each counted from its INDEX 00, as Redump's per-track files). Users give the
 # complete disc: a missing track stops the builder. A Track 1 that differs stops it; an audio track that differs only
 # gives a note, because most rippers don't correct the drive's read offset (the audio is shifted by a few samples,
 # inaudible, but the md5 differs); the PSX audio tracks are copied into the output as the user gave them. The md5
 # of the image the tested toolchain produces is RELEASE_OUT_MD5; another compiler build may give a different (still valid) image.
-RELEASE_VERSION = '0.7.0'
+RELEASE_VERSION = '1.0.0'
 RELEASE_IN_MD5 = {'psx': '4e9e6dcf27ea0e15c5f4d1f93c800378', 'sat': 'a4d575cd681b7d7c88b45d639ed7ffb7'}
 RELEASE_AUDIO_MD5 = {'psx': {2: 'a75dcbb5c831a966c47563e7ea4150c9', 3: '2d7b5e8e94a91bf5423b2356f6a34863'},
                      'sat': {2: 'a2201327867523e4e31de62c445e2996'}}
-RELEASE_OUT_MD5 = '725e9e6b8013d8d5e11364155780b773'
+RELEASE_OUT_MD5 = 'cf66669708e23f3eb3d0de5b7579996c'
 RELEASE_NAME = 'Mega Man 8 - Complete'
 _RAW_SYNC = b'\x00' + b'\xff' * 10 + b'\x00'
 
@@ -6712,6 +9877,7 @@ def cue_tracks(cue):
     return tracks
 
 def _copy_range(src, start, end, dst, h=None):
+    """Copy bytes [start, end) of src to a new file dst, updating hash h if given."""
     with open(src, 'rb') as f, open(dst, 'wb') as o:
         f.seek(start); left = end - start
         while left > 0:
@@ -6721,6 +9887,7 @@ def _copy_range(src, start, end, dst, h=None):
             if h: h.update(b)
 
 def _md5_range(path, start, end):
+    """MD5 hex digest of bytes [start, end) of a file."""
     h = hashlib.md5()
     with open(path, 'rb') as f:
         f.seek(start); left = end - start
@@ -6744,8 +9911,8 @@ RELEASE_NOTES = []                     # audio tracks that differ from the Redum
 RELEASE_DISC_NAMES = {'psx': 'Mega Man 8 (USA) for PlayStation (SLUS-00453)', 'sat': 'Mega Man 8 (USA) for Sega Saturn (T-1216H)'}
 
 def find_disc(kind, path):
-    """The US disc of `kind` ('psx' / 'sat') in `path`: a .cue file, or a folder holding its .cue and .bin files
-    (searched with subfolders). Returns (cue, tracks); every problem ends with a message for the user."""
+    """The disc of `kind` ('psx' / 'sat', the US discs) in `path`: a .cue file, or a folder holding its .cue and .bin
+    files (searched with subfolders). Returns (cue, tracks); every problem ends with a message for the user."""
     other = {'psx': 'sat', 'sat': 'psx'}[kind]; label = {'psx': 'PlayStation', 'sat': 'Saturn'}
     if not os.path.exists(path):
         raise SystemExit(f'Folder not found: {path}\n  Copy the folder holding the {label[kind]} disc (its .cue and .bin files) into '
@@ -6769,7 +9936,7 @@ def find_disc(kind, path):
         print(f'  checking {os.path.basename(c)} ...', flush=True)
         m = _md5_range(tr[0]['file'], tr[0]['start'], tr[0]['end'])
         if m == RELEASE_IN_MD5[kind]:
-            notes = check_audio_tracks(c, tr, RELEASE_AUDIO_MD5[kind])
+            notes = check_audio_tracks(c, tr, RELEASE_AUDIO_MD5[kind]) if kind in RELEASE_AUDIO_MD5 else []
             print(f'  found {RELEASE_DISC_NAMES[kind]} (Track 1 md5 OK' + (', audio tracks OK)' if not notes else ')'))
             for n in notes:
                 print(f'  note: {n}'); RELEASE_NOTES.append(f'{RELEASE_DISC_NAMES[kind]}: {n}')
@@ -6807,6 +9974,7 @@ class ProgressBar:
     PHASES = {'read': (1, 0, 4), 'music': (2, 4, 72), 'build': (2, 76, 17), 'check': (3, 93, 5), 'write': (4, 98, 2)}
     WIDTH = 24
     def __init__(self, out=None):
+        """Set up the build progress display (a redraw thread when output is a terminal)."""
         import threading, time
         self.time, self.out = time.time, out or sys.stdout
         self.tty = bool(getattr(self.out, 'isatty', lambda: False)())
@@ -6815,16 +9983,19 @@ class ProgressBar:
         self.th = threading.Thread(target=self._tick, daemon=True) if self.tty else None
         if self.th: self.th.start()
     def _tick(self):
+        """Background loop redrawing the bar once a second so the elapsed time advances."""
         while not self.stop.wait(1.0):
             with self.lock:
                 if self.step: self._draw()
     def update(self, phase, done=0, total=1, note=''):
+        """Move to a build phase and advance the overall percentage from the work done within it."""
         step, start, share = self.PHASES[phase]
         with self.lock:
             self.step, self.note = step, note
             self.pct = min(100.0, max(self.pct, start + share * min(done, total) / max(total, 1)))
             self._draw()
     def _draw(self):
+        """Draw the bar on a terminal, or print a plain line each time progress crosses a ten-percent step."""
         p = int(self.pct)
         if not self.tty:
             if (self.step, p // 10) != self.plain:
@@ -6836,6 +10007,7 @@ class ProgressBar:
         self.out.write('\r' + line + ' ' * max(0, self.shown - len(line))); self.out.flush()
         self.shown = len(line)
     def close(self):
+        """Stop the redraw thread and finish the output line."""
         self.stop.set()
         if self.th: self.th.join()
         with self.lock:
@@ -6884,7 +10056,7 @@ def release_build(discs, out_dir, keep_work=False):
         out_t1 = os.path.join(out_dir, t1_name)
         tempfile.tempdir = tmp             # the compiler's scratch folders go into tmp and are removed with it
         with build_cache():
-            banks = sat_music_banks()
+            banks = sat_music_banks_parallel(_music_bank_jobs(), tmp)
             build_image(psx_t1, out_t1, saturn_music=banks)
             progress('check', 0, 1, 'Checking the new image')
             check_build(psx_t1, out_t1, saturn_music=banks)
@@ -6939,7 +10111,9 @@ def release_main(argv=None):
               'you gave them. For an exact match, dump the discs with redumper, DiscImageCreator or MPF.')
 
 def main():
+    """Command-line entry point."""
     argv = sys.argv[1:]
+    if argv[:1] == ['_music-bank-worker']: return _music_bank_worker()
     if argv[:1] == ['release']: argv = argv[1:]
     release_main(argv)
 
