@@ -311,6 +311,7 @@ class RawDisc:
 
 # PSX file table in the EXE: 139 x (u32 LBA, u32 size, u32 type) at 0x80136F7C, indexed by file number.
 PSX_FILETAB = 0x80136F7C
+PSX_FILE_COUNT = 139
 PSX_EXE_LBA = 23
 PSX_FREE_LBA = (141946, 142095)      # empty Form-1 sectors at the end of track 1 (142095 has a ripper-quirk ECC: not used)
 PSX_TRACK1_SECTORS = 142096
@@ -3192,7 +3193,7 @@ def sat_music_banks_parallel(jobs, tmpdir):
     progress('music', len(items), len(items), f'Saturn music {len(items)}/{len(items)}')
     return out
 
-def build_image(src_bin, out_bin, workdir=None, extra_patches=(), saturn_music=None):
+def build_image(src_bin, out_bin, workdir=None, extra_patches=(), saturn_music=None, jp=None, jp_sat=None):
     """The current patch on a raw PSX track 1 (all in place, sector EDC/ECC fixed):
       - track 1 extended by PSX_EXTEND_SECTORS empty sectors (extend_track1);
       - STAGE08 overlay with the relocated enemy table + lifted Wood Man / leaf code (build_m2_overlay) in the free
@@ -3230,7 +3231,10 @@ def build_image(src_bin, out_bin, workdir=None, extra_patches=(), saturn_music=N
     if saturn_music is None: saturn_music = sat_music_banks()
     disc = RawDisc(src_bin)
     assert all(0 <= m < PSX_BGM_FIRST_NEW and m != PSX_TENGU_MUSIC for m in saturn_music)
-    ext = PSX_EXTEND_SECTORS + -(-(sum(sectors(len(b)) for b in saturn_music.values()) + SAT_MUSIC_SPARE) // 1024) * 1024
+    sat_jp = jp_sat_music_banks(jp, saturn_music) if jp else None        # README items 14-16, step 2: the JP sound set
+    cw_jp = jp_cw_banks(jp, jp_sat) if jp else None                       # and Wood Man's / Cut Man's music (jp_sat optional)
+    jsec = jp_sound_sectors(jp, sat_jp) + sum(sectors(len(b)) for b in cw_jp.values()) if jp else 0
+    ext = PSX_EXTEND_SECTORS + -(-(sum(sectors(len(b)) for b in saturn_music.values()) + jsec + SAT_MUSIC_SPARE) // 1024) * 1024
     extend_track1(disc, ext)
     assert disc.file_entry(PSX_STAGE08_FILE) == PSX_STAGE08_ENTRY, 'unexpected STAGE08 table entry (already patched?)'
     nxt = disc.free[0]
@@ -3304,9 +3308,14 @@ def build_image(src_bin, out_bin, workdir=None, extra_patches=(), saturn_music=N
     info.update(patch_m8_demos(disc))
     info.update(patch_m8_caustics(disc))                                        # item 8: the intro's caustic backdrop
     progress('build', 4, 6, 'Building the image')
-    m8k = patch_m8_ticker(disc, nxt, workdir); nxt += m8k['tk_sectors']   # M8t4 / item 11: stage-select toggles, boot screen
+    m8k = patch_m8_ticker(disc, nxt, workdir, jp); nxt += m8k['tk_sectors']   # M8t4 / item 11: stage-select toggles, boot screen
     info.update({'m8k_' + k: v for k, v in m8k.items()})
     m8w = patch_m8_water(disc, nxt, workdir); nxt += m8w['m8w_sectors']                # item 8: water effects
+    if jp:                                                                         # step 2: the JP sound set
+        js = patch_jp_sound(disc, nxt, jp, sat_jp, m8k, list(saturn_music.values()) + [m8t_tengu_bank()[0], pbgm47, pbgm49, sat46, sat48], cw_jp)
+        nxt += js['jp_snd_sectors']; info.update(js)
+        ents = struct.pack(f'<{3 * len(JP_CW_ORDER)}I', *[x for k in JP_CW_ORDER for x in (*js['jp_cw'][k], 4)])
+        for ol in (info['new_lba'], info['ovl09_lba']): disc.write(ol, info['vf_off'] + 96, ents)
     info.update(patch_resident(disc, (m8t['tengu_lba'], m8t['tengu_size']), sat, m8k['boot_screen'], workdir))   # resident code: water dispatcher, item 11
     info.update({'m8w_' + k if not k.startswith('m8w') else k: v for k, v in m8w.items()})
     info.update(patch_music_spu_low(disc))
@@ -3355,8 +3364,8 @@ def _check_build_sectors(new_bin, orig_bin):
         lba, size, typ = disc.file_entry(idx); ovl = disc.read(lba, size)
         k = ovl.find(M2_MAGIC if idx == PSX_STAGE08_FILE else M4_MAGIC); assert k > 0
         a = M7E_MUSIC_VF - Psx.OVL_BASE
-        for m in range(BGM_VF_N):                  # music 0x46-0x49, then 0x46 PSX / Saturn, 0x48 PSX / Saturn
-            vf.setdefault(0x46 + m if m < 4 else ('pair', m - 4), set()).add(struct.unpack('<3I', ovl[a + 12 * m:a + 12 * m + 12]))
+        for m in range(BGM_VF_N):                  # music 0x46-0x49, then 0x46 PSX / Saturn, 0x48 PSX / Saturn, then JP
+            vf.setdefault(0x46 + m if m < 4 else ('pair', m - 4) if m < 8 else ('jp', m - 8), set()).add(struct.unpack('<3I', ovl[a + 12 * m:a + 12 * m + 12]))
         tails.add(ovl[BGM_SEL - Psx.OVL_BASE:])
     p46, p48 = build_boss_intro_bank('WOOD1.PAC')[0], build_boss_intro_bank('CUT1.PAC')[0]
     want = {0x46: p46, 0x47: build_music_bank('WOOD2.PAC')[0], 0x48: p48, 0x49: build_music_bank('CUT2.PAC')[0],
@@ -3364,12 +3373,14 @@ def _check_build_sectors(new_bin, orig_bin):
             ('pair', 2): p48, ('pair', 3): build_appear_bank('CUT1.PAC', p48)[0]}
     for m, es in vf.items():
         assert len(es) == 1, (m, es)               # one vf0 for every stage: same entries in both overlays
+        if m[0] == 'jp' if isinstance(m, tuple) else False: continue    # the JP entries: _check_jp_sound
         lba, size, typ = next(iter(es))
         assert typ == 4 and size == len(want[m]) and disc.read(lba, size) == want[m], m
     assert tails == {bgm_sel_blob()}, 'bgm_sel in the stage overlays'
     assert next(iter(vf[('pair', 1)]))[0] >= disc.exe_words(MUS_DATA + MUS_SATBASE, 1)[0] > next(iter(vf[('pair', 0)]))[0]
+    jvf = [next(iter(vf[('jp', k)])) for k in range(BGM_VF_N - 8)]
     vf = {m: e for m, e in vf.items() if not isinstance(m, tuple)}
-    out = dict(sectors_checked=changed, music={hex(m): next(iter(e)) for m, e in sorted(vf.items())})
+    out = dict(sectors_checked=changed, music={hex(m): next(iter(e)) for m, e in sorted(vf.items())}, jp_vf=jvf)
     tg = find_m8_tengu_bank(disc)                    # M8t3: the Saturn Tengu Man bank = a fresh build; the music-5
     assert tg is not None, 'Saturn Tengu Man bank'   # entry is the PSX's (default) or points at that bank
     e5 = disc.file_entry(PSX_TENGU_FILE)
@@ -3424,7 +3435,7 @@ def _check_build_layout(S, disc, ins, n, orig_bin, out):
     assert sum(x != y for x, y in zip(rr_new, rr_old)) == 4, 'layer renderer: only the four dispatcher words change'
     return od,
 
-def _check_build_patches(demo_tail, disc, od, out, saturn_music, tg, vf):
+def _check_build_patches(demo_tail, disc, od, out, saturn_music, tg, vf, jp=None, jp_sat=None):
     """check_build: the patched code and data: DEMO.BIN and its slot, the overlays' hooks, the layer renderer, the HUD;
     adds to out."""
     # M7a: DEMO.BIN rebuilt; its virtual entry points at the bonus overlay. M8t4: the ticker code follows the M7 code and
@@ -3438,11 +3449,27 @@ def _check_build_patches(demo_tail, disc, od, out, saturn_music, tg, vf):
     demo = disc.read(*e8[:2])
     m7len = len(want_demo)
     tail, ti = m8k_demo_tail(m7len)
-    bdata, _ = boot_data()                                 # item 11: the boot screen's data after DEMO.BIN's slot
+    bdata, _ = boot_data(jp)                               # item 11: the boot screen's data after DEMO.BIN's slot
     vo = ti['boot_vf_off']
     assert demo[m7len + vo:m7len + vo + 12] == struct.pack('<3I', e8[0] + PSX_DEMO_SLOT_M8K, len(bdata), 0), 'boot data entry'
     assert disc.read(e8[0] + PSX_DEMO_SLOT_M8K, len(bdata)) == bdata, 'boot data'
     tail = tail[:vo] + demo[m7len + vo:m7len + vo + 12] + tail[vo + 12:]
+    nw_ = 5 * JP_SWITCH_N; lo_ = ti['boot_labo_off']; lw_ = struct.unpack_from(f'<{nw_}I', demo, m7len + lo_)
+    jm_, js_ = ti['boot_jmus_off'], ti['boot_jspu_off']
+    if jp:                                                 # README item 15: the JP-logo files and their switch
+        jl_ = e8[0] + PSX_DEMO_SLOT_M8K + (len(bdata) + 2047) // 2048
+        for k_, (name, (b_, i_)) in enumerate(jp_logo_files(jp)):
+            w_ = lw_[5 * k_:5 * k_ + 5]; ent_ = disc.exe_words(w_[0], 2)
+            assert w_ == (w_[0], ent_[0], ent_[1], jl_, len(b_)) \
+                and (w_[0] - PSX_FILETAB) % 12 == 0 and tuple(ent_) == disc.iso_record(name)[2:] \
+                and disc.read(jl_, len(b_)) == b_, 'JP file ' + name
+            jl_ += (len(b_) + 2047) // 2048
+        out.update(_check_jp_sound(disc, jp, saturn_music, lw_[-5:], demo[m7len + jm_:m7len + jm_ + JP_MUS_N],
+                                   struct.unpack_from('<I', demo, m7len + js_)[0], jp_sat, out.pop('jp_vf')))
+    else: assert out.pop('jp_vf') == [(0, 0, 0)] * (BGM_VF_N - 8) and lw_ == (0,) * nw_ and not any(demo[m7len + jm_:m7len + jm_ + JP_MUS_N] + demo[m7len + js_:m7len + js_ + 4]), 'JP words without the JP disc'
+    tv_ = ti['tv_off']; assert list(struct.unpack_from('<4I', demo, m7len + tv_)) == title_voice_words(od, jp), 'title voice words'
+    assert disc.exe_words(M8K_TITLE_VOICE, 5) == [3 << 26 | (ti['title_voice'] >> 2) & 0x3FFFFFF, m_r(3, 0, 4, 0, 0x21), 0, 0, 0], 'title voice call'
+    for o_, n_ in ((lo_, 4 * nw_), (jm_, JP_MUS_N), (js_, 4), (tv_, 16)): tail = tail[:o_] + demo[m7len + o_:m7len + o_ + n_] + tail[o_ + n_:]
     assert demo[m7len:m7len + len(tail)] == tail, 'DEMO.BIN: M8t4 ticker code'
     sat_pl, nxt = {}, tg[0] + sectors(tg[1])               # item 11: the Saturn banks as build_image places them
     for m in sorted(saturn_music): sat_pl[m] = (nxt, len(saturn_music[m])); nxt += sectors(len(saturn_music[m]))
@@ -3451,6 +3478,8 @@ def _check_build_patches(demo_tail, disc, od, out, saturn_music, tg, vf):
     out['resident'] = [(hex(a), len(b)) for a, b in rw]
     assert disc.exe_words(M8K_INIT_CALL, 1) == od.exe_words(M8K_INIT_CALL, 1), 'stage-select init call (the game\'s stream of file 0x72)'
     assert disc.exe_words(M8K_RENDER_CALL, 1)[0] == 3 << 26 | (ti['tk_frame'] >> 2) & 0x3FFFFFF, 'stage-select render call (tk_frame)'
+    assert disc.exe_words(M8K_REC3_CALL, 1)[0] == 3 << 26 | (ti['title_rec3'] >> 2) & 0x3FFFFFF, 'title record 3 call (title_rec3)'
+    assert all(disc.exe_words(a, 1)[0] == 0 and fp(od.exe_words(a, 1)[0]) == f for a, f in M8K_REC_ALL), 'title init: title_rec3 for every record'
     out['m8_ticker'] = (e8[0], ti['tk_frame'], ti['tk_ovl_size'])
     full = m7len + len(tail)
     if demo_tail is not None and len(demo) > full: out.update(demo_tail(disc, full, demo))
@@ -3508,7 +3537,32 @@ def _check_build_patches(demo_tail, disc, od, out, saturn_music, tg, vf):
     assert nw == (ow & 0xFFFF0000) | m8h_digit_x(), 'HUD lives digit'
     out['m8_hud'] = (m8h_head_x(), m8h_digit_x())
 
-def check_build(orig_bin, new_bin, demo_tail=None, saturn_music=None):
+def _check_jp_sound(disc, jp, saturn_music, row, tab, spu, jp_sat, jvf):
+    """check_build, step 2: the JP sound set as patch_jp_sound places it (PCOMMON's switch row, the JP tables and
+    every file they reach, the music bank's JP SPU address)."""
+    jf, pc = jp_sound(jp); sat_jp = jp_sat_music_banks(jp, saturn_music)
+    ent = PSX_FILETAB + 12 * psx_pcommon_file()
+    assert row == (ent, *disc.exe_words(ent, 2), row[3], len(pc)) and disc.read(row[3], len(pc)) == pc, 'JP PCOMMON row'
+    assert spu == jp_music_spu(jp)[0], 'JP music SPU address'
+    pl, sl = struct.unpack_from('<2I', tab, 0); l_ = pl
+    for n in range(MUS_N):
+        e = disc.file_entry(0x17 + n); us = open(os.path.join(PSX_FILES, 'SOUND', f'PBGM{n:02X}.PAC'), 'rb').read()
+        want = jf[n] if jf[n] != us else disc.read(e[0], e[1])
+        assert tab[MUS_PSXSEC - MUS_PSXBASE + n] == sectors(len(want)) and disc.read(l_, len(want)) == want, f'JP PBGM{n:02X}'
+        l_ += sectors(len(want))
+    assert row[3] == l_ and sl == l_ + sectors(len(pc)), 'JP sound set layout'
+    l_ = sl
+    for m in [PSX_TENGU_MUSIC] + sorted(m for m in sat_jp if m != PSX_TENGU_MUSIC):
+        assert tab[MUS_SATSEC - MUS_PSXBASE + m] == sectors(len(sat_jp[m])) and disc.read(l_, len(sat_jp[m])) == sat_jp[m], f'JP Saturn bank {m:#x}'
+        l_ += sectors(len(sat_jp[m]))
+    assert sum(tab[MUS_SATSEC - MUS_PSXBASE:]) == l_ - sl, 'JP Saturn sectors'
+    cw = jp_cw_banks(jp, jp_sat)                         # music 0x46-0x49 with JAPANESE: the overlays' JP entries
+    for k, e in zip(JP_CW_ORDER, jvf):
+        assert e == (l_, len(cw[k]), 4) and disc.read(l_, len(cw[k])) == cw[k], 'JP music ' + k
+        l_ += sectors(len(cw[k]))
+    return dict(jp_sound=(pl, l_ - pl), jp_sat_changed=sum(1 for m in sat_jp if m != PSX_TENGU_MUSIC and sat_jp[m] != saturn_music[m]))
+
+def check_build(orig_bin, new_bin, demo_tail=None, saturn_music=None, jp=None, jp_sat=None):
     """Independent check of a build: every sector that differs from the original (after the track-1 insertion) has a
     valid MSF header for its position, Mode 2 Form 1 and valid EDC/ECC (inserted sectors included; track 1's moved last
     sector unchanged apart from its header);
@@ -3518,7 +3572,7 @@ def check_build(orig_bin, new_bin, demo_tail=None, saturn_music=None):
     if saturn_music is None: saturn_music = sat_music_banks()
     S, disc, ins, n, out, tg, vf = _check_build_sectors(new_bin, orig_bin)
     od, = _check_build_layout(S, disc, ins, n, orig_bin, out)
-    _check_build_patches(demo_tail, disc, od, out, saturn_music, tg, vf)
+    _check_build_patches(demo_tail, disc, od, out, saturn_music, tg, vf, jp, jp_sat)
     return out
 
 # ----------------------------------------------------------------- sound banks (audio survey)
@@ -3652,12 +3706,13 @@ def sat_bank_sounds(name):
     return out
 
 @_memo
-def build_boss_intro_bank(sat_name, tpl_n=0x29, tpl_sat='BS08B.PAC'):
+def build_boss_intro_bank(sat_name, tpl_n=0x29, tpl_sat='BS08B.PAC', unmute=()):
     """New PSX boss-intro bank (PBGM46 from WOOD1, later PBGM48 from CUT1) built on Capcom's own conversion of a
     robot master's boss-intro bank (PBGM29 = BS08B): its jingle SEQ and music programs 0-15 stay as they are (identical
     on the Saturn, reference §Sound); program 16 gets the Saturn bank's voice-0 sounds. A sample Capcom already converted
     (same bytes in the template's voice 0) reuses Capcom's VAG and tone; the others are encoded at their original rate
-    with center = 60 + base note (no resampling). Returns (pac bytes, info)."""
+    with center = 60 + base note (no resampling). unmute: notes the US Saturn mutes that play anyway (JAPANESE: its
+    Japanese voice lines). Returns (pac bytes, info)."""
     bank = sat_sound_bank(sat_name)['bank']
     pc = psx_pbgm(tpl_n)
     v = vab_split(pc[4], pc[0x201])
@@ -3680,7 +3735,7 @@ def build_boss_intro_bank(sat_name, tpl_n=0x29, tpl_sat='BS08B.PAC'):
         k, hi, sa, nb, is8, smp = lay
         assert k == hi and is8
         ton = sat_layer_raw(sat_name, 0, k)
-        if ton[24] >> 5 == 0:                         # direct level 0: silent on the US Saturn (voice lines it never plays)
+        if ton[24] >> 5 == 0 and k not in unmute:     # direct level 0: silent on the US Saturn (voice lines it never plays)
             info['muted'].append((k, len(smp))); continue
         B = ton[25]; fine = ton[26] - 256 if ton[26] > 127 else ton[26]   # CUT1 notes 2/3: fine 0x7E
         tone_of[k] = len(tone_of)
@@ -6737,7 +6792,7 @@ def _decimate(pcm, d):
 SPU_PITCH_CAP = 3.97              # highest SPU pitch the converter lets a note ask for (the SPU clips at 4.0; margin)
 
 @_memo
-def build_music_bank(sat_name, tpl_n=0x2A, sfx_tpl_n=0x29, seq_song=None, tune=None, cal_keys=False, psx_sfx=False, sfx_pac=None):
+def build_music_bank(sat_name, tpl_n=0x2A, sfx_tpl_n=0x29, seq_song=None, tune=None, cal_keys=False, psx_sfx=False, sfx_pac=None, jp_lines=None, jp_native=False):
     """New PSX music bank (PBGM47 from WOOD2, later PBGM49 from CUT2) converted from a whole Saturn sound bank:
       - SEQ: song 0 -> Sony SEQ (sega_to_sony_seq; channels and program numbers unchanged).
       - VAB: Saturn voice v (music, 1..15) -> program v, one tone per TON layer (key range, base note + fine -> center +
@@ -7034,13 +7089,14 @@ def build_music_bank(sat_name, tpl_n=0x2A, sfx_tpl_n=0x29, seq_song=None, tune=N
     for r in ([] if psx_sfx else raws0):
         L = ton_layer(r); k = L['lo']
         assert L['lo'] == L['hi'] and L['lpctl'] == 0 and L['pcm8']
-        if L['disdl'] == 0: info['muted'].append((0, k)); continue
+        jl = (jp_lines or {}).get(k, False)          # JAPANESE: a muted note that plays (None) or plays this sample
+        if L['disdl'] == 0 and jl is False: info['muted'].append((0, k)); continue
         assert len(tone_of) < 15
         tone_of[k] = len(tone_of); key = 60 + tone_of[k]
-        vk = (L['sa'], L['lsa'], L['lea'], 0, True)
-        up = tune.get('upsample', {}).get(0, 1)
+        vk = (L['sa'], L['lsa'], L['lea'], 0, True) if not jl else ('jp', k)
+        up = 1 if jp_native and jl is not False else tune.get('upsample', {}).get(0, 1)   # JAPANESE lines at the Saturn's rate
         if vk not in vag_of:
-            pcm = ton_pcm(t, L)
+            pcm = ton_pcm(t, L) if not jl else [x << 8 for x in jl]
             if up > 1: pcm = _upsample_linear(pcm, up)
             vags.append(vag_encode(pcm)); vag_of[vk] = (len(vags), 1.0)
         c, sh = _center_shift(key + L['base'] - k - L['fine'] / 256.0 - 12 * math.log2(up))
@@ -7048,7 +7104,7 @@ def build_music_bank(sat_name, tpl_n=0x2A, sfx_tpl_n=0x29, seq_song=None, tune=N
         tn[2] = _libsnd_level(tune.get('gain_db', {}).get(0, 0.0))     # calibration: one-shots 0.8 dB loud at 127
         tn[6] = tn[7] = key; tn[20:24] = struct.pack('<2h', 16, vag_of[vk][0])
         tones[16][tone_of[k]] = tn
-        info['sfx'].append((k, key, c, sh, len(ton_pcm(t, L))))
+        info['sfx'].append((k, key, c, sh, len(ton_pcm(t, L)) if not jl else len(jl)))
     if not psx_sfx: progs[16] = bytearray(tv['progs'][16]); progs[16][0] = len(tone_of)
     drums = {vv for vv, hdr, ls in music if vv in keys_of and not all(L['lo'] == 0 for L in ls)}
     # ---- tone pans that libsnd would lose (sega_to_sony_seq pan_route): voices with a panned tone whose channel gets
@@ -7380,6 +7436,8 @@ TEXT_FONT = {
 #  - the arrows (5 x 9, drawn for this tool) in the font's orange.
 BOOT_BUF = 0x80080000                  # RAM the boot data is read to: zero and unused until the intro movie (02e)
 BOOT_BUF_END = 0x800C0000
+BOOT_PRIMS = BOOT_BUF - 0x2000          # the boot screen's primitives: 2 x 0x400 words right below it (02e: RAM
+                                       # 0x80063800-0x800BFFFF is zero at the boot screen)
 BOOT_VRAM = dict(rays=(640, 256), box=(960, 280), font=(960, 256), clut=640, clut_y=496,
                  title=(768, 256), pv=((768, 272), (832, 256)),   # the title and the window
                  pic=((768, 398), (868, 256)),   # the window's picture of the highlighted row (one at a time): ENEMY
@@ -7387,7 +7445,7 @@ BOOT_VRAM = dict(rays=(640, 256), box=(960, 280), font=(960, 256), clut=640, clu
                  cd_clut=(640, 508),   # the CD's CLUTs (top half, bottom half), rewritten every step (below every picture)
                  help_text=((896, 458), (934, 366)), help=((896, 366), (896, 412)), help_split=152, help_clut=(832, 500), help_text_clut=(848, 500))   # the help texts (2 x 21 rows), the help
                                        # box's picture and CLUT (BOOT_FRAME), the help text's CLUT
-BOOT_AT = dict(box=(11, 39), rows=(86, 118), caption=9, center=88, gap=4,
+BOOT_AT = dict(box=(11, 39), rows=(60, 88, 116, 144), caption=9, center=88, gap=4,
                press=(85, 222), pv=(167, 41), help=(12, 172, 295, 44), help_text=(21, 182))   # screen positions (03, the CUSTOMIZE MODE layout): each row = a
                                        # small-font caption (its top `caption` px above the value's) over the value;
                                        # captions and values centered on x `center` (the box's middle); the frame 5 px from
@@ -7406,7 +7464,9 @@ BOOT_BOX_DRAW_H = 130                  # the selection box as drawn: its ends an
                                        # both, as wide as the two together (x 12-306, y 172-215, 5 px under them, three
                                        # lines tall)
 BOOT_HELP = dict(margin=2, w=277, line=8, rows=3, pal=('STAGE00', 9, 13), side=2,
-                 text=(('GLOBAL SETTING FOR MUSIC.', 'CAN BE OVERRIDDEN PER STAGE.'),
+                 text=(('VERSION HELP TEXT TO COME.',),             # placeholders (the wording comes later)
+                       ('SUBTITLES HELP TEXT TO COME.',),
+                       ('GLOBAL SETTING FOR MUSIC.', 'CAN BE OVERRIDDEN PER STAGE.'),
                        ('CHOOSE BETWEEN CONSOLE-SPECIFIC', 'ENEMY COUNT AND PLACEMENTS.', 'CUT + WOOD MAN ARE PRESENT IN BOTH.')))
                                        # each row's help text in the game's dialogue font (COMNCHAR.PAC chunk 0x101 page 2,
                                        # 8 x 8 cells, 32 a row: BOOT_HELP_CELLS), drawn as the dialogue draws it: an 8-px
@@ -7430,7 +7490,8 @@ BOOT_BIG = dict(**{c: (16 * k, 160) for k, c in enumerate('ABCDEFGH')}, **{c: (1
                 **{c: (128 + 16 * k, 192) for k, c in enumerate('IJKLMNOP')}, Y=(128, 208), Z=(144, 208))
 BOOT_SMALL = dict(**{c: (64 + 16 * k, 208) for k, c in enumerate('ABCD')}, **{c: (16 * k, 224) for k, c in enumerate('EFGHIJKLMNOPQRST')},
                   **{c: (16 * k, 240) for k, c in enumerate('UVWXYZ')})
-BOOT_TEXT = ('MUSIC', 'PLAYSTATION', 'SATURN', 'PRESS START TO EXIT', 'ENEMY LAYOUT')
+BOOT_TEXT = ('MUSIC', 'PLAYSTATION', 'SATURN', 'PRESS START TO EXIT', 'ENEMY LAYOUT', 'VERSION', 'SUBTITLES', 'ENGLISH',
+             'JAPANESE', 'OFF')
 BOOT_TITLE = dict(text='CUSTOMIZE MODE', page=3, pal=49, gap=2, word=12, y=16)   # OPTION MODE's heading font (LABO.PAC
                                        # chunk 0x102 page 3, A-Z in 16 x 16 cells, rows 0-1) in its red palette; letters
                                        # placed by their ink, `gap` px apart and `word` px between the words (as the
@@ -7467,6 +7528,457 @@ def _boot_tile(ch, t):
             px = np.frombuffer(psx_tile(ch[c_], t - p_ * 256), np.uint8)
             i = np.empty(256, np.uint8); i[0::2] = px & 15; i[1::2] = px >> 4; return i.reshape(16, 16)
     raise KeyError(t)
+
+class RawTrack(RawDisc):
+    """A raw MODE2/2352 track read from its file on demand (the JP disc: only a few files are needed)."""
+    def __init__(self, path): self.f = open(path, 'rb'); self.touched = set()
+    def read(self, lba, n, off=0):
+        """n bytes of user data from sector lba (+ off bytes)."""
+        lba += off // 2048; off %= 2048; out = bytearray()
+        for k in range((off + n + 2047) // 2048):
+            self.f.seek((lba + k) * 2352 + self.UD); out += self.f.read(2048)
+        return bytes(out[off:off + n])
+    def file(self, path):
+        """A file's bytes, through its ISO record."""
+        rl, ro, ext, size = self.iso_record(path); return self.read(ext, size)
+
+BOOT_SETS = dict(logo=0x6F)
+BOOT_LOGO_H = 40                       # VERSION's pictures: rows (both discs' logos are 272 x 100, 40 rows at 110 px wide)
+BOOT_LOGO_RECS = (0x801527C4, 0x80151C28)   # title records (US, JP EXE); 8 bytes: set, palette add, step, order, x, y
+
+def boot_jp_parts(jp_path):
+    """(LABO.PAC chunks, EXE reader) of the JP PSX disc's Track 1 (`jp_path`), or None."""
+    if not jp_path: return None
+    d = RawTrack(jp_path)
+    exe = d.file('SLPS_006.30'); t0 = struct.unpack_from('<I', exe, 0x18)[0]
+    return {t: b for t, o, b in unpac_bytes(d.file('STDATA/LABO.PAC'))}, (lambda a, n: exe[0x800 + a - t0:0x800 + a - t0 + n])
+
+def _boot_draw(ch, pieces, pal, out, x, y, index=False):
+    """Draw sprite pieces at (x, y) into `out` (15-bit colors, or palette indices with index=True)."""
+    import numpy as np
+    p9 = np.frombuffer(ch[9], '<u2').reshape(-1, 16)
+    for t, fl, px, py in reversed(pieces):
+        i = _boot_tile(ch, t)
+        if fl & 0x40: i = i[:, ::-1]
+        if fl & 0x80: i = i[::-1]
+        c = p9[(pal + (fl >> 3 & 7)) & 0x7F]
+        m = (i != 0) & (c[i] != 0); X, Y = x + px, y + py
+        out[Y:Y + 16, X:X + 16][m] = (i if index else c[i])[m]
+
+def boot_logo(ch, rd, rec):
+    """The title logo (15-bit colors, 0 = transparent), cropped: (array, its top-left on the title)."""
+    import numpy as np
+    img = np.zeros((240, 320), np.uint16); recs = []
+    for k in range(5):
+        s, pa, st, order = rd(rec + 8 * k, 4); x, y = struct.unpack('<2h', rd(rec + 8 * k + 4, 4))
+        assert s == BOOT_SETS['logo'], 'unexpected title record'
+        recs.append((order, k, st, pa, x, y))
+    for order, k, st, pa, x, y in sorted(recs, reverse=True):
+        if k == 4: st, pa = 4, 4
+        ps, pal = _boot_frame(ch, BOOT_SETS['logo'], st)
+        if len(ps) > 1: _boot_draw(ch, ps, pal + pa, img, x, y)
+    ys, xs = np.nonzero(img)
+    return img[ys.min():ys.max() + 1, xs.min():xs.max() + 1], (int(xs.min()), int(ys.min()))
+
+@_memo
+def boot_version_pics(jp=None):
+    """VERSION's pictures: the title logo of each version (boot_logo, read from the user's discs: the US disc, and the JP
+    disc when given) shrunk to the window's width with the integer Lanczos-3 filter, on black, padded to BOOT_LOGO_H rows
+    (the same for both, whichever discs are given): [(BOOT_LOGO_H, size) 15-bit colors (bit 15 clear)]."""
+    import numpy as np
+    exe = open(os.path.join(PSX_FILES, 'SLUS_004.53'), 'rb').read()
+    srcs = [(pac_chunks('psx', 'LABO'), lambda a, n: exe[0x800 + a - Psx.EXE_BASE:0x800 + a - Psx.EXE_BASE + n], BOOT_LOGO_RECS[0])]
+    jpp = boot_jp_parts(jp)
+    if jpp: srcs.append(jpp + (BOOT_LOGO_RECS[1],))
+    out = []
+    for ch, rd, rec in srcs:
+        lg, _ = boot_logo(ch, rd, rec); lg = lg.astype(np.int64)
+        h, w = lg.shape; n = ENE_PIC['size']; nh = (h * n + w // 2) // w
+        img = np.stack([lg & 31, lg >> 5 & 31, lg >> 10 & 31], -1) * 255 // 31     # transparent (0) = black
+        Wx, Wy = _lanczos(w, n), _lanczos(h, nh); one = 1 << 14
+        t = np.einsum('pj,ojc->opc', Wx, np.einsum('oi,ijc->ojc', Wy, img))
+        v = np.clip((t + one * one // 2) // (one * one), 0, 255)
+        c5 = (v * 31 + 127) // 255
+        out.append((c5[..., 0] | c5[..., 1] << 5 | c5[..., 2] << 10).astype(np.int64))
+    H = BOOT_LOGO_H; assert max(o.shape[0] for o in out) <= H, 'logo height'
+    pad = []
+    for o in out:
+        a = np.zeros((H, o.shape[1]), np.int64); t_ = (H - o.shape[0]) // 2; a[t_:t_ + o.shape[0]] = o; pad.append(a)
+    return pad
+
+def _front_sets(ch):
+    """{set: (frame-table offset in chunk 5, tile base, palette, [[tile, ...] per frame], [piece palette offsets])} of a
+    front-end PAC's sprite sets (chunks 5-8), and the sorted frame-table offsets (with chunk 5's end)."""
+    n = len(ch[6]) // 4; offs = sorted({struct.unpack_from('<I', ch[6], 4 * s_)[0] for s_ in range(n)} | {len(ch[5])})
+    out = {}
+    for s_ in range(n):
+        ft = struct.unpack_from('<I', ch[6], 4 * s_)[0]; base = struct.unpack_from('<H', ch[7], 2 * s_)[0]
+        if ft >= len(ch[5]): continue
+        nf = struct.unpack_from('<2H', ch[5], ft)[1] // 4; fr, po = [], set()
+        for f in range(nf):
+            n_, off = struct.unpack_from('<2H', ch[5], ft + 4 * f)
+            os_ = [ft + off + 4 * k for k in range(n_)]
+            if os_ and os_[-1] + 4 > len(ch[5]): break
+            fr.append([(ch[5][o] | (ch[5][o + 1] & 3) << 8) + base for o in os_]); po |= {ch[5][o + 1] >> 3 & 7 for o in os_}
+        out[s_] = (ft, base, ch[8][s_], fr, po)
+    return out, offs
+
+@_memo
+def jp_labo_pac(jp):
+    """The title file for the Japanese version (README item 15): the US LABO.PAC with the JP disc's title logo, i.e. the
+    JP sprite set BOOT_SETS['logo'] (its frame table and pieces appended to chunk 5, chunk 6 repointed), the JP logo's
+    tiles in chunk 0x102 and the logo palettes that differ (chunk 9; record 4's first frame on the JP palettes moved
+    up by one, see below) and the JP small logo of jp_logo_chunks (chunks 0x101, 0x14); everything else (menus, fonts, the
+    lab) the US disc's. Checked: no other US sprite set uses a replaced tile or palette. Returns (PAC bytes, info)."""
+    import numpy as np
+    us = pac_chunks('psx', 'LABO'); jc, rdj = boot_jp_parts(jp)
+    exe = open(os.path.join(PSX_FILES, 'SLUS_004.53'), 'rb').read()
+    rdu = lambda a, n: exe[0x800 + a - Psx.EXE_BASE:0x800 + a - Psx.EXE_BASE + n]
+    ru = [rdu(BOOT_LOGO_RECS[0] + 8 * k, 8) for k in range(5)]; rj = [rdj(BOOT_LOGO_RECS[1] + 8 * k, 8) for k in range(5)]
+    assert ru[:4] == rj[:4] and ru[4][0] == rj[4][0] and ru[4][2:] == rj[4][2:], 'title records differ beyond record 4\'s palette add'
+    S = BOOT_SETS['logo']; U, _ = _front_sets(us); J, joffs = _front_sets(jc)
+    ft, base, pal, fr, po = J[S]
+    assert (base, pal) == U[S][1:3] and len(fr) == len(U[S][3]), 'logo set'
+    blk = jc[5][ft:min(o for o in joffs if o > ft)]
+    c5 = us[5] + bytes(-len(us[5]) % 4); c6 = bytearray(us[6]); struct.pack_into('<I', c6, 4 * S, len(c5)); c5 += blk
+    tiles = sorted({t for f in fr for t in f}); P = 0x102; t0 = 8 * 256      # chunk 0x102 = VRAM pages 8-12
+    others = {t for s_, v in U.items() if s_ != S for f in v[3] for t in f}
+    assert all(t0 <= t < t0 + len(us[P]) // 128 for t in tiles) and not set(tiles) & others, 'logo tiles'
+    c102 = bytearray(us[P])
+    for t in tiles: c102[128 * (t - t0):128 * (t - t0) + 128] = jc[P][128 * (t - t0):128 * (t - t0) + 128]
+    # Record 4: the US title code lowers its palette add by one when the logo is complete (0x80134C08 / 0x80134C98:
+    # 5 -> 4, the stripe); the JP code has no such step (its add stays 4). The record stays the US one, so the stripe
+    # ends on the JP palette; record 4's first frame (the step in the record) is drawn with the US add and gets the JP
+    # disc's palettes moved up by the difference.
+    adds = (ru[4][1], rj[4][1]); assert adds[0] - 1 == adds[1], 'title record 4 palette add'
+    p9u = np.frombuffer(us[9], '<u2').reshape(-1, 16); p9j = np.frombuffer(jc[9], '<u2').reshape(-1, 16)
+    def offs(f): n_, off = struct.unpack_from('<2H', jc[5], ft + 4 * f); return {jc[5][ft + off + 4 * k + 1] >> 3 & 7 for k in range(n_)}
+    want = {pal + o: pal + o for o in po}                                  # records 0-3 (add 0)
+    want.update({pal + adds[1] + o: pal + adds[1] + o for o in offs(4)})   # record 4 after the step (as drawn on the JP disc)
+    for o in offs(ru[4][2]): assert want.setdefault(pal + adds[0] + o, pal + adds[1] + o) == pal + adds[1] + o, 'logo palette clash'
+    chg = sorted(d_ for d_, s_ in want.items() if (p9u[d_] != p9j[s_]).any())
+    used = {v[2] + o for s_, v in U.items() if s_ != S for o in range(8)}
+    assert not set(chg) & used, 'logo palettes'
+    c9 = bytearray(us[9])
+    for d_ in chg: c9[32 * d_:32 * d_ + 32] = jc[9][32 * want[d_]:32 * want[d_] + 32]
+    # chunk 0x101 = COMNCHAR.PAC's on both discs; the title uploads it, so it carries the JP small logo too (the
+    # attract demos draw it from there, jp_logo_chunks)
+    assert jc[0x101] == {t: b for t, o, b in unpac_bytes(RawTrack(jp).file('STDATA/COMNCHAR.PAC'))}[0x101], 'LABO / COMNCHAR chunk 0x101'
+    lg = jp_logo_chunks(jp)[0]
+    new = {5: c5, 6: bytes(c6), P: bytes(c102), 9: bytes(c9), 0x101: lg[0x101], 0x14: lg[0x14]}
+    ents = [(t, new.get(t, b)) for t, b in pac_entries(os.path.join(PSX_FILES, 'STDATA', 'LABO.PAC'))]
+    return pac_build(ents), dict(us_add=adds[0], jp_add=adds[1], tiles=len(tiles), pals=chg, set_bytes=len(blk))
+
+JP_LOGO_PACS = ('PDEMO00', 'PDEMO01', 'PDEMO02', 'PDEMO03', 'PDEMO04', 'GETDEMO')   # + every STAGE*.PAC: the small logo
+JP_LOGO_FILES = ('LABO', 'COMNCHAR', 'GETDEMO')   # carry the common set's frames (0x13) and palettes (0x14); switched
+
+# ---- README items 14-16, step 2: the Japanese voices. With JAPANESE every music file-table entry, the common sound
+# bank and the music bank's sound-memory address follow the JP disc: a second, complete set of the 70 PSX music files
+# (the JP disc's where it differs, else the build's US file) and of the converted Saturn banks (rebuilt with the JP
+# stage sounds where their PSX bank differs), each back to back as item 11's tables need, then the JP PCOMMON. The boot
+# screen copies the JP set's tables over item 11's (boot_jmus), switches PCOMMON's entry (the last boot_labo row),
+# moves the music bank up (boot_jspu: PCOMMON's JP body is larger) and reloads PCOMMON, as the sound init loads it.
+JP_SWITCH_N = len(JP_LOGO_FILES) + 1            # boot_labo rows: the JP-logo files, then PCOMMON.PAC
+JP_MUS_N = MUS_SATSEC + MUS_N - MUS_PSXBASE     # bytes of item 11's tables a JP set replaces: first LBAs, sectors
+assert JP_MUS_N % 4 == 0
+PSX_STREAM, PSX_VAB_CLOSE, PSX_STREAM_DEST = 0x800FB9C0, 0x800C699C, 0x8016D294   # stream a PAC; SsVabClose; its dest table
+PSX_SND_INIT_PCOMMON = 0x800FD170               # sound init: jal PSX_STREAM; ori a0, zero, <PCOMMON's file number>
+M8K_TITLE_VOICE = 0x800FEF6C   # US title: ori v0, zero, <count>; bne v1, v0, +3; nop; jal sound_centered; ori a0, zero, <sound>
+JP_TITLE_VOICE2 = 0x800FEFBC   # JP EXE: the same five words for its second line (after the first, on the same counter)
+
+def _title_voice_pair(w, snd):
+    """(count, sound) of a title-voice block (M8K_TITLE_VOICE's five words; snd = the sound call's target)."""
+    assert w[0] >> 16 == 0x3402 and w[1] >> 16 == 0x1462 and w[1] & 0xFFFF == 3 and w[2] == 0, 'title voice block'
+    assert w[3] == 3 << 26 | (snd >> 2) & 0x3FFFFFF and w[4] >> 16 == 0x3404, 'title voice call'
+    return w[0] & 0xFFFF, w[4] & 0xFFFF
+
+def title_voice_words(disc, jp=None):
+    """title_voice_w: the US title's (count, sound) and, with the JP disc, its title's second line's (from its EXE)."""
+    out = list(_title_voice_pair(disc.exe_words(M8K_TITLE_VOICE, 5), 0x800FD100))
+    if jp:
+        d = RawTrack(jp); exe = d.file('SLPS_006.30'); t0 = struct.unpack_from('<I', exe, 0x18)[0]
+        w = struct.unpack_from('<5I', exe, 0x800 + JP_TITLE_VOICE2 - t0)
+        w0 = struct.unpack_from('<5I', exe, 0x800 + JP_TITLE_VOICE2 - 0x1C - t0)   # its first line: the US one
+        snd = (w[3] & 0x3FFFFFF) << 2 | t0 & 0xF0000000
+        assert _title_voice_pair(w0, snd) == tuple(out), 'JP title: first line'
+        out += list(_title_voice_pair(w, snd))
+    else: out += [0, 0]
+    return out
+
+JP_FIT_STEP = 192                               # voice resampling steps per octave (1/16 semitone = 8 tone shift units)
+
+def _psx_exe_reader():
+    exe = open(os.path.join(PSX_FILES, 'SLUS_004.53'), 'rb').read()
+    return lambda a, n: exe[0x800 + a - Psx.EXE_BASE:0x800 + a - Psx.EXE_BASE + n]
+
+def psx_rec0_id():
+    """Load record 0's VAB-id word (where the common bank's VAB id is kept), read from the US EXE."""
+    r = struct.unpack('<8I', _psx_exe_reader()(PSX_BGM_LOAD_RECS, 32))
+    assert r[0] == 0 and r[4] == 1, 'unexpected music load records'
+    return r[1]
+
+def psx_pcommon_file():
+    """PCOMMON.PAC's file-table number (the one file the sound init streams before the first music file)."""
+    rd = _psx_exe_reader(); size = os.path.getsize(os.path.join(PSX_FILES, 'SOUND', 'PCOMMON.PAC'))
+    li = [i for i in range(PSX_FILE_COUNT) if struct.unpack('<3I', rd(PSX_FILETAB + 12 * i, 12))[1] == size]
+    assert len(li) == 1, 'PCOMMON file entry'
+    jal, ori = struct.unpack('<2I', rd(PSX_SND_INIT_PCOMMON, 8))
+    assert jal == 3 << 26 | (PSX_STREAM >> 2) & 0x3FFFFFF and ori == 0x0D << 26 | 4 << 16 | li[0], 'sound init'
+    return li[0]
+
+@_memo
+def jp_sound(jp):
+    """The JP PSX disc's sound files: ([PBGM00 .. PBGM45 PAC bytes], PCOMMON PAC bytes). Same SEQs and sound-ID
+    tables as the US files (asserted); only the VAB headers and bodies differ."""
+    d = RawTrack(jp); out = []
+    for n in range(MUS_N):
+        b = d.file(f'SOUND/PBGM{n:02X}.PAC'); u = open(os.path.join(PSX_FILES, 'SOUND', f'PBGM{n:02X}.PAC'), 'rb').read()
+        cj, cu = ({t: c for t, o, c in unpac_bytes(x)} for x in (b, u))
+        assert sorted(cj) == sorted(cu) and all(cj[t] == cu[t] for t in cu if t not in (4, 0x201)), f'JP PBGM{n:02X}'
+        assert len(b) % 2048 == 0 and len(b) // 2048 < 256
+        out.append(b)
+    pc = d.file('SOUND/PCOMMON.PAC')
+    cj = {t: c for t, o, c in unpac_bytes(pc)}; cu = {t: c for t, o, c in unpac_bytes(open(os.path.join(PSX_FILES, 'SOUND', 'PCOMMON.PAC'), 'rb').read())}
+    assert sorted(cj) == sorted(cu) and len(cj[3]) == len(cu[3]) and all(cj[t] == cu[t] for t in cu if t not in (3, 0x200)), 'JP PCOMMON'
+    return out, pc
+
+def jp_sat_music_banks(jp, saturn_music):
+    """{music: bank} of the JP set's Saturn banks: every bank of saturn_music and music 5 (the Tengu Man bank), built
+    with the JP disc's stage sounds where its PSX bank PBGMnn differs from the US one (the same bank otherwise)."""
+    jf, _ = jp_sound(jp); names = sat_music_numbers(); out = {}
+    for m in sorted(set(saturn_music) | {PSX_TENGU_MUSIC}):
+        us = m8t_tengu_bank()[0] if m == PSX_TENGU_MUSIC else saturn_music[m]
+        if jf[m] == open(os.path.join(PSX_FILES, 'SOUND', f'PBGM{m:02X}.PAC'), 'rb').read(): out[m] = us; continue
+        name = 'ST03A.PAC' if m == PSX_TENGU_MUSIC else names[m]
+        out[m] = jp_fit_bank(jp, name, {t: c for t, o, c in unpac_bytes(jf[m])}, psx_pbgm(m))
+    return out
+
+def _vag_oneshot_pcm(vb):
+    """16-bit samples of a one-shot VAG in Capcom's layout (a zero block, data blocks up to the one flagged end, then
+    the silent block): the data blocks only."""
+    ends = [i for i in range(16, len(vb) - 15, 16) if vb[i + 1] & 1]
+    assert ends and not any(vb[i + 1] & 2 for i in range(16, ends[0] + 1, 16)), 'not a one-shot VAG'
+    out = []; _vag_dec(vb[:ends[0] + 16], 16, 0, 0, out)
+    return out
+
+def _resample_down(pcm, f):
+    """pcm at f times its rate (f < 1): windowed-sinc low-pass at the new Nyquist (Kaiser window, 32 taps per side)."""
+    import numpy as np
+    x = np.asarray(pcm, float); W = 32; m = int(len(x) * f)
+    t = np.arange(m) / f; k0 = np.floor(t).astype(int)
+    k = k0[:, None] + np.arange(-W + 1, W + 1)[None, :]; d = t[:, None] - k
+    h = f * np.sinc(f * d) * np.kaiser(2 * W + 1, 8.0)[np.clip(np.round(d + W).astype(int), 0, 2 * W)]
+    y = (np.where((k >= 0) & (k < len(x)), x[np.clip(k, 0, len(x) - 1)], 0.0) * h).sum(axis=1)
+    return [int(v) for v in np.clip(np.round(y), -32768, 32767)]
+
+def jp_fit_bank(jp, name, sfx, us):
+    """A JP Saturn bank (build_music_bank with the JP stage sounds `sfx`, us = the US PSX bank's chunks) that fits the
+    music sound memory left after the JP common bank: if it does not, the JP voice samples (the VAGs that differ from
+    the US bank's) are resampled to a lower rate, j / JP_FIT_STEP octave at a time, the smallest j that fits, and their
+    tones keep their pitch (center / shift raised by the same amount). The music is unchanged."""
+    import math
+    room = jp_music_spu(jp)[1]
+    body = lambda b: len({t: c for t, o, c in unpac_bytes(b)}[0x201])
+    b = build_music_bank(name, psx_sfx=True, sfx_pac=sfx)[0]
+    if body(b) <= room: return b
+    vj, vu = vab_split(sfx[4], sfx[0x201]), vab_split(us[4], us[0x201])
+    assert len(vj['vags']) == len(vu['vags'])
+    diff = [i for i in range(len(vj['vags'])) if vj['vags'][i] != vu['vags'][i]]
+    pcm = {i: _vag_oneshot_pcm(vj['vags'][i]) for i in diff}
+    j = max(1, math.ceil(-JP_FIT_STEP * math.log2(1 - (body(b) - room) / sum(len(vj['vags'][i]) for i in diff))))
+    while True:
+        assert j <= JP_FIT_STEP // 4, (name, 'JP voices would lose more than a quarter octave')
+        f = 2 ** (-j / JP_FIT_STEP); v = vab_split(sfx[4], sfx[0x201])
+        for i in diff: v['vags'][i] = vag_encode(_resample_down(pcm[i], f))
+        for p in range(len(v['tones'])):
+            for tn in v['tones'][p]:
+                if any(tn) and struct.unpack('<h', tn[22:24])[0] - 1 in diff:
+                    tn[4], tn[5] = _center_shift(tn[4] - tn[5] / 128 + j * 12 / JP_FIT_STEP)   # whole 1/128 steps: exact
+        hdr, bd = vab_join(v)
+        b = build_music_bank(name, psx_sfx=True, sfx_pac={**sfx, 4: hdr, 0x201: bd})[0]
+        if body(b) <= room: return b
+        j += 1
+
+class RawSatTrack(RawTrack):
+    """A raw MODE1/2352 Saturn track read from its file on demand (the JP Saturn disc)."""
+    UD = 16
+
+JP_SAT_LINE_BANKS = ('WOOD1.PAC', 'WOOD2.PAC', 'CUT1.PAC', 'CUT2.PAC')   # Saturn banks with voice lines of their own
+
+def _ton_voice0(t):
+    """Raw voice-0 layers (0x20 bytes each) of a Saturn TON chunk."""
+    v = struct.unpack('>H', t[8:10])[0]
+    return [t[v + 4 + 0x20 * l:v + 4 + 0x20 * (l + 1)] for l in range(t[v + 2] + 1)]
+
+@_memo
+def jp_sat_lines(jp_sat):
+    """{bank: {note: signed 8-bit sample tuple, or None}} of Wood Man's / Cut Man's voice lines with JAPANESE: every
+    note the US Saturn mutes (its Japanese line, None = the US sample) and, with the JP Saturn disc (`jp_sat` = its
+    Track 1, optional), every note whose sample differs there (the US Saturn's English recordings: the JP disc's
+    Japanese ones). Asserted: the JP layers differ from the US ones only in sample address, length and level."""
+    d = RawSatTrack(jp_sat) if jp_sat else None; out = {}
+    for name in JP_SAT_LINE_BANKS:
+        tu = sat_bank_chunks(name)[1]; lu = _ton_voice0(tu); lines = {}
+        tj = {t: c for t, o, c in unpac_bytes(d.file(name))}[0x203] if d else None
+        lj = _ton_voice0(tj) if d else lu
+        assert len(lj) == len(lu), name
+        for a, b in zip(lu, lj):
+            La, Lb = ton_layer(a), ton_layer(b); k = La['lo']
+            assert a[:2] == b[:2] and a[10:24] == b[10:24] and a[25:] == b[25:] and a[24] & 31 == b[24] & 31 and La['pcm8'], (name, k)
+            sa, sb = tu[La['sa']:La['sa'] + La['lea']], (tj[Lb['sa']:Lb['sa'] + Lb['lea']] if d else None)
+            if d and sb != sa: assert Lb['disdl'], (name, k); lines[k] = tuple(x - 256 if x > 127 else x for x in sb)
+            elif La['disdl'] == 0: lines[k] = None
+        out[name] = lines
+    return out
+
+def jp_cw_banks(jp, jp_sat):
+    """Music 0x46-0x49 with JAPANESE (as build_image builds the US ones; jp_sat_lines): {'p46', 's46', 'p48', 's48'
+    (the appear jingles, PSX / Saturn music), 'p47', 'p49' (the boss themes): bank bytes}. A theme over the music
+    sound memory left after the JP common bank keeps its Japanese lines at the Saturn's rate instead of the tune's x2."""
+    jl = jp_sat_lines(jp_sat); out = {}; room = jp_music_spu(jp)[1]
+    for w, a, b in (('WOOD', '46', '47'), ('CUT', '48', '49')):
+        assert all(v is None for v in jl[w + '1.PAC'].values()), 'appear jingle: the same samples on both discs'
+        out['p' + a] = build_boss_intro_bank(w + '1.PAC', unmute=tuple(sorted(jl[w + '1.PAC'])))[0]
+        out['s' + a] = build_appear_bank(w + '1.PAC', out['p' + a])[0]
+        out['p' + b] = build_music_bank(w + '2.PAC', jp_lines=jl[w + '2.PAC'])[0]
+        if len({t: c for t, o, c in unpac_bytes(out['p' + b])}[0x201]) > room:   # over: the Japanese lines at the Saturn's
+            out['p' + b] = build_music_bank(w + '2.PAC', jp_lines=jl[w + '2.PAC'], jp_native=True)[0]   # own rate (not x2)
+    return out
+JP_CW_ORDER = ('p46', 's46', 'p48', 's48', 'p47', 'p49')   # the overlays' entries after the US pairs (bgm_sel)
+
+def jp_music_spu(jp):
+    """(SPU address, room) of the music bank after the JP common bank (patch_music_spu_low's rule)."""
+    rd = _psx_exe_reader(); r0 = struct.unpack('<4I', rd(PSX_BGM_LOAD_RECS, 16))
+    body = len({t: c for t, o, c in unpac_bytes(jp_sound(jp)[1])}[0x200])
+    cu = {t: c for t, o, c in unpac_bytes(open(os.path.join(PSX_FILES, 'SOUND', 'PCOMMON.PAC'), 'rb').read())}
+    top = r0[3] + -(-len(cu[0x200]) // SPU_DMA_BLOCK) * SPU_DMA_BLOCK + SPU_MUSIC_BODY_MAX_LOW
+    new = r0[3] + -(-body // SPU_DMA_BLOCK) * SPU_DMA_BLOCK
+    return new, top - new
+
+def jp_sound_sectors(jp, sat_jp):
+    """Sectors the JP sound set takes on the disc."""
+    jf, pc = jp_sound(jp)
+    return sum(sectors(len(b)) for b in jf) + sectors(len(pc)) + sum(sectors(len(b)) for b in sat_jp.values())
+
+def patch_jp_sound(disc, lba, jp, sat_jp, m8k, us_banks, cw):
+    """Place the JP sound set at `lba` (the 70 music files back to back, PCOMMON, the Saturn banks back to back: Tengu
+    Man's first, then by music number) and write the boot screen's JP data into DEMO.BIN (m8k = patch_m8_ticker's
+    info): PCOMMON's switch row, the JP tables, the JP music-bank SPU address. us_banks: every US music bank the game
+    can still load with JAPANESE (the sound test's), checked against the smaller room too. cw = jp_cw_banks, placed
+    last (the stage overlays' JP entries point at them: build_image)."""
+    jf, pc = jp_sound(jp); spu, room = jp_music_spu(jp)
+    files = []
+    for n in range(MUS_N):
+        e = disc.file_entry(0x17 + n)
+        us = open(os.path.join(PSX_FILES, 'SOUND', f'PBGM{n:02X}.PAC'), 'rb').read()
+        files.append(jf[n] if jf[n] != us else disc.read(e[0], e[1]))    # identical on both discs: the build's file
+    big = [(hex(m), len(c)) for m, b in list(enumerate(files)) + list(sat_jp.items()) + list(enumerate(us_banks)) + list(cw.items())
+           for c in [{t: x for t, o, x in unpac_bytes(b)}[0x201]] if len(c) > room]
+    assert not big, ('music banks over the JP sound memory', room, big)
+    out = dict(jp_snd_lba=lba, jp_spu=spu, jp_room=room); l_ = lba
+    for b in files: l_ += place_file(disc, l_, b)
+    pcl = l_; l_ += place_file(disc, l_, pc)
+    satl = l_
+    for m in [PSX_TENGU_MUSIC] + sorted(m for m in sat_jp if m != PSX_TENGU_MUSIC): l_ += place_file(disc, l_, sat_jp[m])
+    out['jp_cw'] = {}
+    for k in JP_CW_ORDER: out['jp_cw'][k] = (l_, len(cw[k])); l_ += place_file(disc, l_, cw[k])
+    tab = bytearray(JP_MUS_N)
+    struct.pack_into('<2I', tab, 0, lba, satl)
+    for n, b in enumerate(files): tab[MUS_PSXSEC - MUS_PSXBASE + n] = sectors(len(b))
+    for m, b in sat_jp.items(): tab[MUS_SATSEC - MUS_PSXBASE + m] = sectors(len(b))
+    assert satl > lba                                    # bgm_sel: a Saturn bank's LBA >= the first Saturn LBA > any PSX file's
+    ent = PSX_FILETAB + 12 * psx_pcommon_file(); e = disc.exe_words(ent, 2)
+    assert tuple(e) == disc.iso_record('SOUND/PCOMMON.PAC')[2:]
+    d0 = disc.file_entry(PSX_DEMO_FILE)[0]
+    disc.write(d0, m8k['jsw_row'], struct.pack('<5I', ent, e[0], e[1], pcl, len(pc)))
+    disc.write(d0, m8k['jmus_at'], bytes(tab)); disc.write(d0, m8k['jspu_at'], struct.pack('<I', spu))
+    out.update(jp_pcommon=(pcl, len(pc)), jp_sat_lba=satl, jp_snd_sectors=l_ - lba, jp_mus=bytes(tab))
+    return out
+
+@_memo
+def jp_logo_chunks(jp):
+    """README item 15: the JP disc's small game logo (the loading screens and the attract demos) in US data: one frame
+    of the common sprite set (its frames = chunk 0x13, its five palettes = chunk 0x14 of COMNCHAR.PAC, LABO.PAC and
+    GETDEMO.PAC, identical copies; the same frame in every stage, demo and GETDEMO file's chunk 5), drawn from chunk
+    0x101 (identical in COMNCHAR / LABO). The frame is the one whose tiles are the logo cells the JP disc changes. The
+    JP disc moves three of its pieces: their cells get the JP pixels moved by the same amount, so the US piece lists
+    draw the JP logo unchanged. The JP disc also changes the palettes the logo uses: a palette other frames use is a
+    reordering of the US colors, so the logo cells' indices are mapped to the US slots; a palette only the logo uses
+    takes the JP colors. The other changed cells (fonts, unused cells) stay US.
+    Returns ({0x101: chunk, 0x14: chunk}, info)."""
+    import numpy as np
+    d = RawTrack(jp); jcom = {t: b for t, o, b in unpac_bytes(d.file('STDATA/COMNCHAR.PAC'))}
+    jst = {t: b for t, o, b in unpac_bytes(d.file('STDATA/STAGE00.PAC'))}
+    us = pac_chunks('psx', 'COMNCHAR'); C = 0x101; P0 = 21
+    for n_ in JP_LOGO_FILES:
+        assert all(pac_chunks('psx', n_)[c_] == us[c_] for c_ in (0x13, 0x14) + ((C,) if n_ == 'LABO' else ())), n_
+    assert len(us[C]) == len(jcom[C]) and len(us[0x14]) == len(jcom[0x14]) == 5 * 32, 'COMNCHAR chunks'
+    diff = {P0 * 256 + t for t in range(len(us[C]) // 128) if psx_tile(us[C], t) != psx_tile(jcom[C], t)}
+    def frame_pieces(blob, ft, k):
+        n_, off = struct.unpack_from('<2H', blob, ft + 4 * k)
+        return [struct.unpack_from('<BBbb', blob, ft + off + 4 * i) for i in range(n_)]
+    U, _ = _front_sets(pac_chunks('psx', 'STAGE00')); J, _ = _front_sets(jst)
+    hits = {(v[0], k, s_) for s_, v in U.items() for k, fl in enumerate(v[3]) if set(fl) & diff and min(fl) >= P0 * 256 and max(fl) < (P0 + 1) * 256}
+    assert len({(ft, k) for ft, k, s_ in hits}) == 1, f'small logo frame: {hits}'
+    ft, k, s_ = min(hits); base = U[s_][1]
+    pu = frame_pieces(pac_chunks('psx', 'STAGE00')[5], ft, k); pj = frame_pieces(jst[5], J[s_][0], k)
+    assert J[s_][1] == base and [p_[:2] for p_ in pu] == [p_[:2] for p_ in pj] and not any(p_[1] & 0xC3 for p_ in pu), 'small logo pieces'
+    assert len({p_[0] for p_ in pu}) == len(pu), 'small logo: a tile used twice'
+    nf = struct.unpack_from('<2H', us[0x13], 0)[1] // 4           # chunk 0x13 = the set's frame table
+    assert nf == len(U[s_][3]) and frame_pieces(us[0x13], 0, k) == pu, 'common frame table (chunk 0x13)'
+    names = JP_LOGO_PACS + tuple(sorted(f[:-4] for f in os.listdir(os.path.join(PSX_FILES, 'STDATA')) if f.startswith('STAGE')))
+    for n_ in names:                                   # the same frame (pieces) in every file that has the set
+        Sx, _ = _front_sets(pac_chunks('psx', n_)); assert Sx[s_][1] == base and frame_pieces(pac_chunks('psx', n_)[5], Sx[s_][0], k) == pu, n_
+    tiles = {p_[0] + base for p_ in pu}
+    allp = [f[:-4] for f in sorted(os.listdir(os.path.join(PSX_FILES, 'STDATA')))]
+    allp = [n_ for n_ in allp if all(c_ in pac_chunks('psx', n_) for c_ in (5, 6, 7, 8))]
+    others = [(n_, s2, k2) for n_ in allp for s2, v in _front_sets(pac_chunks('psx', n_))[0].items() for k2, f in enumerate(v[3])
+              if set(f) & tiles and not (s2 == s_ and k2 == k)]
+    assert not others, f'small logo cells used elsewhere: {others[:4]}'
+    def cell_of(blob, t):
+        c_ = np.frombuffer(psx_tile(blob, t), np.uint8); i = np.empty(256, np.uint8); i[0::2] = c_ & 15; i[1::2] = c_ >> 4
+        return i.reshape(16, 16)
+    pal_u = np.frombuffer(us[0x14], '<u2').reshape(5, 16); pal_j = np.frombuffer(jcom[0x14], '<u2').reshape(5, 16)
+    offs = {p_[1] >> 3 & 7 for p_ in pu}
+    shared = {o for k2 in range(nf) if k2 != k for p_ in frame_pieces(us[0x13], 0, k2) for o in [p_[1] >> 3 & 7]}
+    new14 = bytearray(us[0x14]); remap = {}
+    for o in sorted(offs):
+        if o in shared:                                # other frames draw with it: the logo's slots move to the US colors
+            used = set()
+            for p_ in pu:
+                if p_[1] >> 3 & 7 == o: used |= set(cell_of(jcom[C], p_[0] + base - P0 * 256).ravel().tolist())
+            m = {0: 0}
+            for v in sorted(used - {0}):
+                at = [w for w in range(1, 16) if pal_u[o][w] == pal_j[o][v]]; assert at, f'small logo palette {o}: color missing'
+                m[v] = v if v in at else at[0]
+            remap[o] = m
+        else:                                          # only the logo: the JP colors
+            new14[32 * o:32 * o + 32] = jcom[0x14][32 * o:32 * o + 32]; remap[o] = None
+    out = bytearray(us[C]); moved = 0
+    for a_, b_ in zip(pu, pj):
+        t = a_[0] + base - P0 * 256; cell = cell_of(jcom[C], t); o = a_[1] >> 3 & 7
+        if remap[o]: lut = np.array([remap[o].get(v, v) for v in range(16)], np.uint8); cell = lut[cell]
+        dx, dy = a_[2] - b_[2], a_[3] - b_[3]
+        if dx or dy:                                   # draw at the US position what the JP piece draws at its own
+            ys, xs = np.nonzero(cell)
+            assert 0 <= ys.min() - dy and ys.max() - dy <= 15 and 0 <= xs.min() - dx and xs.max() - dx <= 15, 'small logo: moved piece'
+            new = np.zeros_like(cell); new[ys - dy, xs - dx] = cell[ys, xs]; cell = new; moved += 1
+        f_ = cell.reshape(-1); psx_put_tile(out, t, bytes((f_[0::2] | f_[1::2] << 4).astype(np.uint8)))
+    return {C: bytes(out), 0x14: bytes(new14)}, dict(set=s_, frame=k, cells=len(pu), moved=moved,
+                                                      remapped=sorted(o for o in remap if remap[o]), jp_palettes=sorted(o for o in remap if not remap[o]))
+
+def jp_logo_files(jp):
+    """[(disc path, (PAC bytes, info))] of the files the version switches, in disc order: the title file, then the
+    other JP_LOGO_FILES."""
+    return [('STDATA/LABO.PAC', jp_labo_pac(jp))] + [(f'STDATA/{n_}.PAC', jp_logo_pac(jp, n_)) for n_ in JP_LOGO_FILES if n_ != 'LABO']
+
+@_memo
+def jp_logo_pac(jp, name):
+    """The JP-logo copy of LABO / COMNCHAR / GETDEMO (JP_LOGO_FILES; the title file has more, jp_labo_pac): the US file
+    with jp_logo_chunks' chunks 0x101 (where the file has it) and 0x14. Returns (PAC bytes, info)."""
+    new, info = jp_logo_chunks(jp); path = os.path.join(PSX_FILES, 'STDATA', name + '.PAC'); have = pac_chunks('psx', name)
+    ents = [(t, new[t] if t in new and t in have else b) for t, b in pac_entries(path)]
+    return pac_build(ents), info
 
 def _boot_slice(src, w, h, cols, rows):
     """Stretch src: cols / rows = (kept first, the one repeated, kept last)."""
@@ -7939,14 +8451,17 @@ def cd_picture(kind):
 
 @_memo
 @_memo
-def boot_data():
-    """The boot data file (bytes) and its summary (the stamp reads v + RELEASE_VERSION).
+def boot_data(jp=None):
+    """The boot data file (bytes) and its summary (the stamp reads v + RELEASE_VERSION); jp = the JP PSX Track 1 or None
+    (without it VERSION shows ENGLISH and is locked, and only the US logo is in the data).
     Layout (little-endian): header u16 nload, nitem, npic, 0; u32 frames, load, item, piece, cd (offsets); then
     nload x (s16 x, y, w, h; u32 offset): images uploaded to VRAM (the last npic = the window's pictures, uploaded one at
     a time: ENEMY LAYOUT's PSX then Saturn, left and right halves; MUSIC's CD, PSX then Saturn); nitem x (u16 first
     piece, count; s16 left arrow x, right arrow x, arrow y, 0): texts (MUSIC, PLAYSTATION, SATURN, PRESS START TO EXIT),
     then the version stamp (0, 0, x, y, width, 0; its picture at BOOT_VER's u, 6 rows), then item 13's ENEMY LAYOUT,
-    PLAYSTATION, SATURN (the second row);
+    PLAYSTATION, SATURN, then VERSION, ENGLISH, JAPANESE (JAPANESE without pieces when no JP disc), SUBTITLES, OFF
+    (rows: 0 VERSION, 1 SUBTITLES, 2 MUSIC, 3 ENEMY LAYOUT); the header's fourth u16 = 1 when the JP disc was given;
+    the window's pictures are followed by M8K_BOOT_NHELP loads: each row's help text (its two parts), one row at a time;
     pieces x (s16 x, y; u8 u, v; u16 0): the font cells; the ray palette frames (14 x 16 colors); the CD's CLUTs
     (PSX then Saturn, 32 steps x (top half, bottom half) x 256 colors)."""
     import numpy as np
@@ -7982,6 +8497,7 @@ def boot_data():
     assert hx + b_ <= tx and tx + BOOT_HELP['w'] <= hx + hw_ - b_ and hy + b_ <= ty \
         and ty + BOOT_HELP['line'] * BOOT_HELP['rows'] - 1 <= hy + hh_ - b_, 'help text area'
     tx = BOOT_AT['help_text'][0]
+    assert 2 * len(BOOT_HELP['text']) == M8K_BOOT_NHELP and len(BOOT_HELP['text']) == len(BOOT_AT['rows'])
     hl = BOOT_HELP['line']; hpic = np.zeros((hl * BOOT_HELP['rows'] * len(BOOT_HELP['text']), (BOOT_HELP['w'] + 7) // 4 * 4), np.uint8)
     tb = np.frombuffer(pac_chunks('psx', 'COMNCHAR')[0x101], np.uint8)[2 * 32768:2 * 32768 + 24 * 128].reshape(24, 128)
     tf = np.empty((24, 256), np.uint8); tf[:, 0::2] = tb & 15; tf[:, 1::2] = tb >> 4   # the dialogue font's first three rows
@@ -8000,18 +8516,20 @@ def boot_data():
             hpic[y:y + hl, x:x + lw] = ln                       # the font's own shading, no shadow (as the dialogue)
     hts = [hpic[:, :256], hpic[:, 256:]]                        # 256 px + the rest (one texture page each)
     assert hts[1].shape[1] > 0 and hpic.shape[1] % 4 == 0
-    for pos, h_ in zip(V['help_text'], hts):
-        blobs.append(pos + (h_.shape[1] // 4, h_.shape[0], _boot_4bpp(h_, h_.shape[1] // 4)))
+    RH = hl * BOOT_HELP['rows']; hblobs = []                    # one row's help at a time (uploaded with the row)
+    for r_ in range(len(BOOT_HELP['text'])):
+        for pos, h_ in zip(V['help_text'], hts):
+            h_ = h_[r_ * RH:(r_ + 1) * RH]; hblobs.append(pos + (h_.shape[1] // 4, RH, _boot_4bpp(h_, h_.shape[1] // 4)))
     from collections import Counter
     f_, c_, n_ = BOOT_HELP['pal']
     blobs.append(V['help_text_clut'] + (16, 1, [0] + [int(c) for c in np.frombuffer(pac_chunks('psx', f_)[c_], '<u2').reshape(-1, 16)[n_][1:]]))
-    news = [V['help_text'][0] + (64, hpic.shape[0]), V['help_text'][1] + (hts[1].shape[1] // 4, hpic.shape[0]),
+    news = [V['help_text'][0] + (64, RH), V['help_text'][1] + (hts[1].shape[1] // 4, RH),
             V['help_text_clut'] + (16, 1),
             V['help'][0] + ((hk + 3) // 4, hb.shape[0]), V['help'][1] + ((hb.shape[1] - hk + 3) // 4, hb.shape[0]),
             V['help_clut'] + (16, 1)]
     for x, y, w, h_ in news:
         assert x // 64 == (x + w - 1) // 64 and y // 256 == (y + h_ - 1) // 256, 'help image crosses a texture page'
-        assert sum(1 for bx_, by_, bw_, bh_, _ in blobs if bx_ < x + w and x < bx_ + bw_ and by_ < y + h_ and y < by_ + bh_) == 1, 'help VRAM overlap'
+        assert sum(1 for bx_, by_, bw_, bh_, _ in blobs + hblobs[:2] if bx_ < x + w and x < bx_ + bw_ and by_ < y + h_ and y < by_ + bh_) == 1, 'help VRAM overlap'
     assert BOOT_BOX_DRAW_H >= 64 and BOOT_BOX[1] - 64 >= 64, 'box band chunks'
     f0, f1 = BOOT_FONT_ROWS; pg = _boot_page(ch)
     blobs.append((V['font'][0], V['font'][1] + f0, 64, f1 - f0, _boot_4bpp(pg[f0:f1], 64)))
@@ -8048,10 +8566,17 @@ def boot_data():
         items.append((len(pieces), len(cells), al, ar, ay))
         pieces.extend((X + dx, Y, u, v) for dx, u, v in cells)
     T = BOOT_TEXT
-    for t, row, kind in ((T[0], 0, 'caption'), (T[1], 0, 'value'), (T[2], 0, 'value'), (T[3], None, 'press')):
+    for t, row, kind in ((T[0], 2, 'caption'), (T[1], 2, 'value'), (T[2], 2, 'value'), (T[3], None, 'press')):
         text(t, row, kind)                                      # 0-3: MUSIC, its values, PRESS START TO EXIT
     items.append((len(pieces), 0, BOOT_VER['right'] - vw, BOOT_VER['top'], vw + 1))      # 4: the version stamp
-    for t, row, kind in ((T[4], 1, 'caption'), (T[1], 1, 'value'), (T[2], 1, 'value')):  # 5-7: item 13's ENEMY LAYOUT row
+    for t, row, kind in ((T[4], 3, 'caption'), (T[1], 3, 'value'), (T[2], 3, 'value')):  # 5-7: item 13's ENEMY LAYOUT row
+        text(t, row, kind)
+    jpp = bool(jp)
+    for t, row, kind in ((T[5], 0, 'caption'), (T[7], 0, 'value')):                     # 8-9: VERSION, ENGLISH
+        text(t, row, kind)
+    if jpp: text(T[8], 0, 'value')                              # 10: JAPANESE (only with the JP disc)
+    else: items.append((len(pieces), 0, 0, 0, 0))
+    for t, row, kind in ((T[6], 1, 'caption'), (T[9], 1, 'value')):                     # 11-12: SUBTITLES, OFF (locked)
         text(t, row, kind)
     # the title and the window (CUSTOMIZE MODE layout)
     ti, tw = boot_title()
@@ -8079,15 +8604,20 @@ def boot_data():
         ix, cl = cd_picture(kind); n = CD_PIC['size']
         blobs.append(V['pic'][0] + (n // 2, n, [int(ix[y, x]) | int(ix[y, x + 1]) << 8 for y in range(n) for x in range(0, n, 2)])); npic += 1
         cdcl += [int(c) for c in cl.flatten()]
+    for lg in boot_version_pics(jp):                                    # VERSION: each version's logo (left / right halves)
+        hw = ENE_PIC['size'] // 2
+        for k in (0, 1):
+            blobs.append(V['pic'][k] + (hw, lg.shape[0], [int(v) for v in lg[:, k * hw:(k + 1) * hw].flatten()])); npic += 1
+    blobs += hblobs                                                     # each row's help text (M8K_BOOT_NHELP loads)
     cx, cy = V['cd_clut']                                               # the CD's CLUT rows overlap no picture
     assert not any(x < cx + 256 and cx < x + w and y < cy + 2 and cy < y + h for x, y, w, h, _ in blobs), 'CD CLUT'
-    n_ = lambda k: items[k][1]                                  # words per frame in b_draw (PRIMS: 0x200 per buffer)
-    words = 5 * (n_(3) + max(n_(1), n_(2)) + n_(0) + max(n_(6), n_(7)) + n_(5) + 4)
+    n_ = lambda k: items[k][1]                                  # words per frame in b_draw (BOOT_PRIMS: 0x400 per buffer)
+    words = 5 * (n_(3) + max(n_(1), n_(2)) + n_(0) + max(n_(6), n_(7)) + n_(5) + max(n_(9), n_(10)) + n_(8) + n_(11) + n_(12) + 4)
     words += 5 * (1 + 2 + -(-(BOOT_BOX_DRAW_H - 64) // 64) + 1 + 1 + 2 + 2 + 2 + 2) + 4 * 7 + 2 * 12
-    assert words <= 0x200, ('boot screen primitives', words)
+    assert words <= 0x400, ('boot screen primitives', words)
     hdr = 28; load_off = hdr; item_off = load_off + 12 * len(blobs); piece_off = item_off + 12 * len(items)
     frames_off = piece_off + 8 * len(pieces); cd_off = frames_off + 2 * frames.size; data_off = cd_off + 2 * len(cdcl)
-    out = bytearray(struct.pack('<4H5I', len(blobs), len(items), npic, 0, frames_off, load_off, item_off, piece_off, cd_off))
+    out = bytearray(struct.pack('<4H5I', len(blobs), len(items), npic, 1 if jpp else 0, frames_off, load_off, item_off, piece_off, cd_off))
     tail = bytearray(); offs = []
     for x, y, w, h, words in blobs:
         assert len(words) == w * h, (x, y, w, h, len(words))
@@ -8100,8 +8630,8 @@ def boot_data():
     out += struct.pack(f'<{len(cdcl)}H', *cdcl)
     assert len(out) == data_off and data_off % 4 == 0
     out += tail
-    assert BOOT_BUF + len(out) <= BOOT_BUF_END
-    return bytes(out), dict(boot_bytes=len(out), boot_loads=len(blobs), boot_pieces=len(pieces))
+    assert BOOT_BUF + len(out) <= BOOT_BUF_END, ('boot data size', hex(len(out)))
+    return bytes(out), dict(boot_bytes=len(out), boot_has_ver=jpp, boot_loads=len(blobs), boot_pieces=len(pieces))
 
 # ----------------------------------------------------------------- M8t4: the stage-select ticker (item 11's music toggles)
 # Stage select (02b §Stage select): mode function 0x800FF8C4, state struct 0x8017054C (+0 state, 1 = waiting for input;
@@ -8120,6 +8650,12 @@ M8K_BASE = 0x801DD000                 # highest link address checked for the tic
 M8K_PRIMS = 0x801E8000                # 2 x 0x800 bytes of primitives (free RAM at the stage select)
 M8K_INIT_CALL, M8K_INIT_FP = 0x800FF9C8, '926c3991090f'     # jal 0x800FB9C0 (stream file 0x72), a0 set in the delay slot
 M8K_RENDER_CALL, M8K_RENDER_FP = 0x800FF92C, 'd6e9aa9f4173' # jal 0x800F96C0 (render the rest)
+M8K_REC3_CALL, M8K_REC3_FP = 0x80134AE0, '74db13f2e1f2'     # title object init: jal 0x80105864 (delete) for record 3 =
+                                     # the logo's subtitle, deleted by the US code; repointed to title_rec3 (README item 15)
+M8K_REC_ALL = ((0x80134AD4, 'f314a38734ec'), (0x80134ADC, '05f187ceda9b'))   # the init's "record 3 only" branch and
+                                     # its sb zero, 5(s0): both become nop, so title_rec3 runs for every title record
+PSX_OBJ_ANIM, PSX_TITLE_SUBSTATE = 0x801048DC, 0x801CF844   # set an object's animation step; the title's sub-state byte
+PSX_OBJ_DELETE = 0x80105864
 M8K_SELECT = 0x100                    # pad bit of Select (pad pressed this frame 0x801B2958)
 M8K_SOUND = 0x0E                      # common-bank sound (PCOMMON, loaded everywhere; chosen for the toggle)
 M8K_TICK_GAP = 40                     # px between ticker passes; 1 px every 2 frames (30 px/s)
@@ -8291,13 +8827,15 @@ void tk_frame(void)
    hook after it loaded this overlay; 03 §Open plans item 11 "Boot screen design"). It reads the boot data (the
    pictures, read from the user's discs by the builder) through the virtual file entry boot_vfe to @BUF@, uploads them
    to VRAM x 640-1023, y 256-511 (unused before the title) and draws, back to front: the stage select's rays with
-   their palette cycle, the selection box with the rows MUSIC and ENEMY LAYOUT (a white small-font caption over each
-   value; the highlighted value orange with blinking arrows), the window with the highlighted row's picture (MUSIC: the
-   spinning CD of the chosen version, its CLUTs rewritten every @CD_STEP@ frames; ENEMY LAYOUT: that layout's scene),
-   the help box with the highlighted row's help, PRESS START TO EXIT, the version stamp. The screen opens on MUSIC.
-   Up / Down: the other row (sound @S_ROW@); Left / Right: the highlighted row's value (sound @S_VAL@); Start alone
-   confirms (sound @S_OK@), sets the global music choice and the enemies byte, fades to black and waits until every
-   button is released, so the press does not skip the intro. */
+   their palette cycle, the selection box with the rows VERSION, SUBTITLES, MUSIC and ENEMY LAYOUT (a white small-font
+   caption over each value; the highlighted value orange with blinking arrows), the window with the highlighted row's
+   picture (VERSION: that version's title logo; SUBTITLES: none; MUSIC: the spinning CD of the chosen version, its CLUTs
+   rewritten every @CD_STEP@ frames; ENEMY LAYOUT: that layout's scene), the help box with the highlighted row's help
+   (uploaded with the row), PRESS START TO EXIT, the version stamp. The screen opens on VERSION.
+   Up / Down: the row above / below, wrapping (sound @S_ROW@); Left / Right: the highlighted row's value (sound
+   @S_VAL@); a locked row (SUBTITLES; VERSION without the JP disc) has no arrows and plays @S_LOCK@. Start alone
+   confirms (sound @S_OK@), sets the version byte, the global music choice and the enemies byte, fades to black and
+   waits until every button is released, so the press does not skip the intro. */
 typedef struct { s16 x, y, w, h; u32 off; } BLoad;
 typedef struct { u16 first, n; s16 al, ar, ay, z; } BItem;
 typedef struct { s16 x, y; u8 u, v; u16 z; } BPiece;
@@ -8305,6 +8843,22 @@ typedef struct { u16 nload, nitem, npic, z; u32 frames, load, item, piece, cd; }
 extern void file_load(int idx, void *dst);     /* 0x800FB7A4 */
 extern int load_done(void);                    /* 0x800FC1E0 */
 u32 boot_vfe[6] __attribute__((aligned(4), section(".data"))) = {1};   /* the builder writes the entry in here */
+u32 boot_labo[@NJF@ * 5] __attribute__((aligned(4), section(".data"))) = {1}; /* the builder, per switched file
+                     (LABO.PAC, COMNCHAR.PAC, GETDEMO.PAC, PCOMMON.PAC): its file-table entry address, its US (LBA,
+                     size), the JP copy's (LBA, size); used only with the JP disc */
+u32 boot_jmus[@JMUS_W@] __attribute__((aligned(4), section(".data"))) = {1};  /* the builder: item 11's tables (first
+                     LBA and sectors of every music file and Saturn bank) for the JP sound sets; used with JAPANESE */
+u32 boot_jspu[1] __attribute__((aligned(4), section(".data"))) = {1};   /* the builder: the music bank's SPU address
+                     after the JP common bank */
+u32 title_voice_w[4] __attribute__((aligned(4), section(".data"))) = {1};   /* the builder: the title's (count, sound),
+                     then the JP title's second (count, sound) (0 without the JP disc) */
+void title_voice(u32 c)                        /* the title's voice, called with the counter it counts down: the US */
+{                                              /* title says its name; with JAPANESE the JP title's second line too */
+  if (c == title_voice_w[0]) sound_centered(title_voice_w[1], 0);
+  if (MUS[@V@] && title_voice_w[3] && c == title_voice_w[2]) sound_centered(title_voice_w[3], 0);
+}
+extern void psx_stream(u32 file);              /* 0x800FB9C0: stream a PAC through the dest table at @DESTP@ */
+extern void vab_close(s16 id);                 /* 0x800C699C: libsnd SsVabClose */
 #define BUF   ((u8 *)@BUF@)
 #define OT    ((void *)(DRAWSTRUCT + 0x94))
 #define CLUT(x, y) ((u32)((y) << 6 | (x) >> 4))
@@ -8330,17 +8884,19 @@ static void b_text(const BHdr *h, int k, u32 clut, int arrows)
   for (i = 0; i < it->n; i++) b_sprt(p[i].x, p[i].y, p[i].u, p[i].v, 16, 16, clut);
 }
 /* one frame; prims added to the fade's OT entry are drawn in reverse order, so the front comes first */
-static void b_draw(const BHdr *h, u32 sat, u32 ene, u32 row, u32 arrows, u32 dark)   /* arrows: bit 0 the arrows,
+static void b_draw(const BHdr *h, u32 ver, u32 sat, u32 ene, u32 row, u32 arrows, u32 dark)   /* arrows: bit 0 the arrows,
                                                                                   bit 1 PRESS START TO EXIT */
 {
   static const u32 cl_w = CLUT(@CLUT_X@ + 32, @CLUT_Y@ + 2), cl_o = CLUT(@CLUT_X@ + 48, @CLUT_Y@ + 2);
-  bp = PRIMS + (DRAWBUF & 1) * 0x200;
+  bp = (u32 *)@BPRIMS@ + (DRAWBUF & 1) * 0x400;
   if (dark) { b_tile(0, 0, 320, 240, 0x62, GRAY(dark)); b_mode(TP(0, 0, 0, 2)); }       /* B - F: towards black */
   { const BItem *vs = (const BItem *)(BUF + h->item) + 4;                       /* the version stamp (6 rows) */
     b_sprt(vs->al, vs->ar, @VER_U@, 0, vs->ay, 6, CLUT(@CLUT_X@ + 64, @CLUT_Y@ + 2)); }
   if (arrows & 2) b_text(h, 3, cl_w, 0);
-  b_text(h, 1 + sat, row == 0 ? cl_o : cl_w, row == 0 && (arrows & 1)); b_text(h, 0, cl_w, 0);   /* captions white */
-  b_text(h, 6 + ene, row == 1 ? cl_o : cl_w, row == 1 && (arrows & 1)); b_text(h, 5, cl_w, 0);   /* item 13: ENEMY LAYOUT */
+  b_text(h, 9 + ver, row == 0 ? cl_o : cl_w, row == 0 && (arrows & 1) && h->z); b_text(h, 8, cl_w, 0);   /* VERSION */
+  b_text(h, 12, row == 1 ? cl_o : cl_w, 0); b_text(h, 11, cl_w, 0);                              /* SUBTITLES (locked) */
+  b_text(h, 1 + sat, row == 2 ? cl_o : cl_w, row == 2 && (arrows & 1)); b_text(h, 0, cl_w, 0);   /* captions white */
+  b_text(h, 6 + ene, row == 3 ? cl_o : cl_w, row == 3 && (arrows & 1)); b_text(h, 5, cl_w, 0);   /* item 13: ENEMY LAYOUT */
   b_mode(TP(@FONT_X@, @FONT_Y@, 0, 0));
   { int k_, n_; u32 cb = CLUT(@CLUT_X@ + 16, @CLUT_Y@ + 2);     /* the box: its ends, its middle band in 64-row pieces */
     b_sprt(@BOX_SX@, @BOX_SY@, (@BOX_X@ & 63) * 4, @BOX_Y@ & 255, @BOX_W@, 32, cb);
@@ -8350,9 +8906,9 @@ static void b_draw(const BHdr *h, u32 sat, u32 ene, u32 row, u32 arrows, u32 dar
     }
     b_sprt(@BOX_SX@, @BOX_SY@ + @BOX_DH@ - 32, (@BOX_X@ & 63) * 4, (@BOX_Y@ + @BOX_H@ - 32) & 255, @BOX_W@, 32, cb); }
   b_mode(TP(@BOX_X@, @BOX_Y@, 0, 0));
-  b_sprt(@HT_SX@, @HT_SY@, (@HT_X@ & 63) * 4, (@HT_Y@ + @HT_RH@ * row) & 255, 256, @HT_RH@,
+  b_sprt(@HT_SX@, @HT_SY@, (@HT_X@ & 63) * 4, @HT_Y@ & 255, 256, @HT_RH@,
          CLUT(@HTC_X@, @HTC_Y@));                                                  /* the highlighted row's help */
-  b_sprt(@HT_SX@ + 256, @HT_SY@, (@HT2_X@ & 63) * 4, (@HT2_Y@ + @HT_RH@ * row) & 255, @HT2_W@, @HT_RH@,
+  b_sprt(@HT_SX@ + 256, @HT_SY@, (@HT2_X@ & 63) * 4, @HT2_Y@ & 255, @HT2_W@, @HT_RH@,
          CLUT(@HTC_X@, @HTC_Y@));                                                  /* its last 256+ columns */
 @HELP_BOX@
   b_sprt(@TI_SX@, @TI_SY@, 0, @TI_Y@ & 255, @TI_W@, 16, CLUT(@CLUT_X@ + 80, @CLUT_Y@ + 2));       /* CUSTOMIZE MODE */
@@ -8360,12 +8916,13 @@ static void b_draw(const BHdr *h, u32 sat, u32 ene, u32 row, u32 arrows, u32 dar
   b_mode(TP(@PA_X@, @PA_Y@, 0, 0));
   b_sprt(@PV_SX@, @PV_SY@, 0, @PB_Y@ & 255, @PV_W@, @PV_H@, CLUT(@CLUT_X@ + 112, @CLUT_Y@ + 2)); /* its sprocket strips */
   b_mode(TP(@PB_X@, @PB_Y@, 0, 0));
-  if (row) {                              /* the window's picture: ENEMY LAYOUT's scene (15 bpp) */
-    b_sprt(@PV_SX@ + @PI_X@ + @PIC_W@, @PV_SY@ + @PI_Y@, @PIC1_X@ & 63, @PIC1_Y@ & 255, @PIC_W@, @PIC_H@, 0);
+  if (row == 3 || row == 0) {             /* the window's picture: ENEMY LAYOUT's scene or VERSION's logo (15 bpp) */
+    int y = @PV_SY@ + @PI_Y@ + (row ? 0 : @LOGO_Y@), ph_ = row ? @PIC_H@ : @LOGO_H@;
+    b_sprt(@PV_SX@ + @PI_X@ + @PIC_W@, y, @PIC1_X@ & 63, @PIC1_Y@ & 255, @PIC_W@, ph_, 0);
     b_mode(TP(@PIC1_X@, @PIC1_Y@, 2, 0));
-    b_sprt(@PV_SX@ + @PI_X@, @PV_SY@ + @PI_Y@, @PIC0_X@ & 63, @PIC0_Y@ & 255, @PIC_W@, @PIC_H@, 0);
+    b_sprt(@PV_SX@ + @PI_X@, y, @PIC0_X@ & 63, @PIC0_Y@ & 255, @PIC_W@, ph_, 0);
     b_mode(TP(@PIC0_X@, @PIC0_Y@, 2, 0));
-  } else {                                /* MUSIC's CD (8 bpp): top and bottom halves, each with its own CLUT */
+  } else if (row == 2) {                  /* MUSIC's CD (8 bpp): top and bottom halves, each with its own CLUT */
     b_sprt(@PV_SX@ + @PI_X@, @PV_SY@ + @PI_Y@ + @CD_H@, (@PIC0_X@ & 63) * 2, (@PIC0_Y@ + @CD_H@) & 255, 2 * @PIC_W@, @PIC_H@ - @CD_H@, CLUT(@CDX@, @CDY@ + 1));
     b_sprt(@PV_SX@ + @PI_X@, @PV_SY@ + @PI_Y@, (@PIC0_X@ & 63) * 2, @PIC0_Y@ & 255, 2 * @PIC_W@, @CD_H@, CLUT(@CDX@, @CDY@));
     b_mode(TP(@PIC0_X@, @PIC0_Y@, 1, 0));
@@ -8382,27 +8939,50 @@ static void b_clut(const BHdr *h, u32 sat, u32 k)                    /* the CD's
   static s16 r[4] = {@CDX@, @CDY@, 256, 2};
   load_image((void *)r, BUF + h->cd + 1024 * (32 * sat + k));
 }
-static void b_pic(const BHdr *h, u32 row, u32 sat, u32 ene, u32 k)  /* upload the highlighted row's picture */
-{
-  const BLoad *l = (const BLoad *)(BUF + h->load) + h->nload - h->npic + (row ? 2 * ene : 4 + sat);
+static void b_pic(const BHdr *h, u32 row, u32 ver, u32 sat, u32 ene, u32 k)  /* upload the highlighted row's picture */
+{                                                                             /* and help text */
+  const BLoad *l = (const BLoad *)(BUF + h->load) + h->nload - @NHELP@ + 2 * row;
+  load_image((void *)l, BUF + l->off); load_image((void *)(l + 1), BUF + l[1].off);
+  l = (const BLoad *)(BUF + h->load) + h->nload - @NHELP@ - h->npic;
+  if (row == 1) return;                                              /* SUBTITLES: no picture */
+  l += row == 3 ? 2 * ene : row == 2 ? 4 + sat : 6 + 2 * ver;
   load_image((void *)l, BUF + l->off);
-  if (row) load_image((void *)(l + 1), BUF + l[1].off); else b_clut(h, sat, k);
+  if (row != 2) load_image((void *)(l + 1), BUF + l[1].off); else b_clut(h, sat, k);
+}
+/* The title objects' init ends here for every record (the title runs with DEMO.BIN loaded).
+   README item 15: the US title deletes title record 3 (the logo's subtitle, an empty frame on the US disc; the JP title
+   shows it): with the Japanese version the object stays and is shown again, as on the JP disc.
+   Record 4 (the logo's stripe and letter shadow) reaches its finished frame only on the title's white flash (step 4,
+   palette add - 1, state 3); a title set up without the fly-in (sub-state 2: back from OPTION MODE, the continue screen
+   or Bonus Mode) has no flash, so both discs left it on its first frame without the shadow. It is finished here. */
+extern void obj_delete(u8 *o);                 /* 0x80105864 */
+extern void obj_anim(u8 *o, u32 a, u32 s);     /* 0x801048DC */
+void title_rec3(u8 *o)
+{
+  if (o[7] == 3) { if (MUS[@V@]) o[5] = 1; else { o[5] = 0; obj_delete(o); } }
+  else if (o[7] == 4 && *(volatile signed char *)@SUBST@ == 2 && o[1] == 2) { obj_anim(o, 0, 4); o[0x24]--; o[1] = 3; }
 }
 void boot_screen(void)
 {
   const BHdr *h = (const BHdr *)BUF;
-  u32 n, k, fk = 0, sat = G_, ene = MUS[@E@], row = 0, step = 0, ph = 0, cs = 0, ck = 0;
+  u32 n, k, fk = 0, ver = MUS[@V@], sat = G_, ene = MUS[@E@], row = 0, step = 0, ph = 0, cs = 0, ck = 0;
   file_load(((u32)boot_vfe - @FILETAB@ + 11) / 12, BUF);
   while (!load_done()) yield_(1);
-  for (k = 0; k < h->nload - h->npic; k++) load_image((void *)((const BLoad *)(BUF + h->load) + k), BUF + ((const BLoad *)(BUF + h->load) + k)->off);
-  b_pic(h, row, sat, ene, ck);
+  for (k = 0; k < h->nload - h->npic - @NHELP@; k++) load_image((void *)((const BLoad *)(BUF + h->load) + k), BUF + ((const BLoad *)(BUF + h->load) + k)->off);
+  if (!h->z) ver = 0;                                                /* without the JP disc: ENGLISH, locked */
+  b_pic(h, row, ver, sat, ene, ck);
   for (n = 0; ; n++) {
     u32 key = PAD_NEW;
     if (n >= @WAIT@ && (key & 0x800)) break;                          /* Start only */
-    if (key & (0x1000 | 0x4000)) { row ^= 1; b_pic(h, row, sat, ene, ck); sound_centered(@S_ROW@, 0); ph = 0; }  /* Up / Down */
-    else if (key & (0x8000 | 0x2000)) {                                /* Left / Right */
-      if (row) ene ^= 1; else sat ^= 1;
-      b_pic(h, row, sat, ene, ck); sound_centered(@S_VAL@, 0); ph = 0;
+    if (key & (0x1000 | 0x4000)) {                                     /* Up / Down (wrapping) */
+      row = (row + (key & 0x1000 ? 3 : 1)) & 3; b_pic(h, row, ver, sat, ene, ck); sound_centered(@S_ROW@, 0); ph = 0;
+    } else if (key & (0x8000 | 0x2000)) {                              /* Left / Right */
+      if (row == 1 || (row == 0 && !h->z)) sound_centered(@S_LOCK@, 0);   /* locked: SUBTITLES, VERSION without JP */
+      else {
+        if (row == 0) ver ^= 1; else if (row == 2) sat ^= 1; else ene ^= 1;
+        b_pic(h, row, ver, sat, ene, ck); sound_centered(@S_VAL@, 0);
+      }
+      ph = 0;
     }
     if (++cs >= @CD_STEP@) { cs = 0; ck = (ck + 1) & 31; b_clut(h, sat, ck); }   /* the CD turns one step */
     if (++step >= @RAY_STEP@) {                                        /* the rays' palette cycle */
@@ -8410,24 +8990,42 @@ void boot_screen(void)
       step = 0; if (++fk >= 14) fk = 0;
       load_image((void *)r, BUF + h->frames + 32 * fk);
     }
-    b_draw(h, sat, ene, row, (ph < @BLINK@) | (n % (2 * @PBLINK@) < @PBLINK@) << 1, 0);
+    b_draw(h, ver, sat, ene, row, (ph < @BLINK@) | (n % (2 * @PBLINK@) < @PBLINK@) << 1, 0);
     if (++ph >= 2 * @BLINK@) ph = 0;
   }
   sound_centered(@S_OK@, 0);
-  G_ = sat; MUS[@E@] = ene;
-  for (n = 1; n <= @FADE@; n++) b_draw(h, sat, ene, row, 2, 255 * n / @FADE@);
-  while (PAD_HELD) b_draw(h, sat, ene, row, 2, 255);
-  b_draw(h, sat, ene, row, 2, 255);
+  G_ = sat; MUS[@V@] = ver; MUS[@E@] = ene;
+  if (h->z)                                                          /* the logos follow the version */
+    for (k = 0; k < @NJF@ * 5; k += 5) {
+      u32 *e = (u32 *)boot_labo[k];
+      e[0] = boot_labo[k + 1 + 2 * ver]; e[1] = boot_labo[k + 2 + 2 * ver];
+    }
+  if (h->z && ver) {                                                 /* JAPANESE: the JP sound sets (music entries */
+    for (k = 0; k < @JMUS_N@; k++) MUS[@PB@ + k] = ((const u8 *)boot_jmus)[k];   /* follow item 11's tables) */
+    *(volatile u32 *)@REC1_SPU@ = boot_jspu[0];                     /* the music bank after the larger common bank */
+  }
+  for (n = 1; n <= @FADE@; n++) b_draw(h, ver, sat, ene, row, 2, 255 * n / @FADE@);
+  while (PAD_HELD) b_draw(h, ver, sat, ene, row, 2, 255);
+  b_draw(h, ver, sat, ene, row, 2, 255);
+  if (h->z && ver) {                                                 /* JAPANESE: reload the common sound bank (its */
+    vab_close(*(volatile s16 *)@REC0_ID@);                          /* entry now names the JP copy), as the sound */
+    *(volatile u32 *)@DESTP@ = @BGM_DEST@;                          /* init loads it; the music loaded with it is */
+    psx_stream(@PCOMMON_FILE@);                                      /* overwritten, so it is marked unloaded */
+    while (!load_done()) yield_(1);
+    *(volatile u8 *)@BANKNUM@ = 0xFF;
+  }
 }
 """
 # DEMO.BIN grows past its 9-sector slot with the ticker inside it; it moves to a slot of this many sectors in the free
 # area, with room left for a test image's own additions.
-PSX_DEMO_SLOT_M8K = 13
+PSX_DEMO_SLOT_M8K = 14
 M8K_BOOT_WAIT, M8K_BOOT_BLINK, M8K_BOOT_RAY_STEP = 30, 36, 3   # frames: before Start counts; arrows shown / hidden; per ray palette step
 M8K_BOOT_PRESS_BLINK = 60             # frames PRESS START TO EXIT is shown / hidden (1 s / 1 s; shown through the fade)
 M8K_BOOT_CD_STEP = 3                     # frames per step of the MUSIC picture's CD (32 steps: one turn in 1.6 s)
 M8K_BOOT_FADE = 30                       # the fade to black, frames
-M8K_BOOT_SOUNDS = (0x14, 0x0E, 0x43)   # PCOMMON: row, value, Start
+M8K_BOOT_SOUNDS = (0x14, 0x0E, 0x43, 0x39)   # PCOMMON: row, value, Start, a locked row's Left / Right
+M8K_BOOT_NHELP = 8                       # the boot data's last loads: each row's help text (two parts), uploaded with the row
+MUS_V = 2                                # the version byte (0 English, 1 Japanese; set by CUSTOMIZE MODE's VERSION row)
 
 @_memo
 def m8k_images():
@@ -8452,7 +9050,9 @@ def m8k_overlay(mus_apply, workdir=None, base=M8K_BASE):
                      BLINK_ON_=str(M8K_BLINK[0]), BLINK_OFF_=str(M8K_BLINK[1]), HINT_Y_=str(M8K_HINT_XY[1]),
                      HINT_X_=str(M8K_HINT_XY[0]), HINT_PX_=str(hpx), MUS_=f'{MUS_DATA:#x}', G_=str(MUS_G), OV_=str(MUS_OV),
                      LEVELS_=f'{sum(1 << c_ for c_ in MUS_LEVELS):#x}u', BUF_=f'{BOOT_BUF:#x}', FILETAB_=f'{PSX_FILETAB:#x}u',
-                     E_=str(ENE_E), WAIT_=str(M8K_BOOT_WAIT), BLINK_=str(M8K_BOOT_BLINK), PBLINK_=str(M8K_BOOT_PRESS_BLINK), RAY_STEP_=str(M8K_BOOT_RAY_STEP),
+                     E_=str(ENE_E), NJF_=str(JP_SWITCH_N), JMUS_W_=str(JP_MUS_N // 4), JMUS_N_=str(JP_MUS_N), PB_=str(MUS_PSXBASE),
+                     REC1_SPU_=f'{PSX_BGM_LOAD_RECS + 16 + 12:#x}', REC0_ID_=f'{psx_rec0_id():#x}', DESTP_=f'{PSX_STREAM_DEST:#x}',
+                     BGM_DEST_=f'{PSX_BGM_DEST:#x}', PCOMMON_FILE_=f'{psx_pcommon_file():#x}', BANKNUM_=f'{PSX_BANK_NUM:#x}', SUBST_=f'{PSX_TITLE_SUBSTATE:#x}', BPRIMS_=f'{BOOT_PRIMS:#x}', V_=str(MUS_V), NHELP_=str(M8K_BOOT_NHELP), S_LOCK_=f'{M8K_BOOT_SOUNDS[3]:#x}', WAIT_=str(M8K_BOOT_WAIT), BLINK_=str(M8K_BOOT_BLINK), PBLINK_=str(M8K_BOOT_PRESS_BLINK), RAY_STEP_=str(M8K_BOOT_RAY_STEP),
                      FADE_=str(M8K_BOOT_FADE), S_ROW_=f'{M8K_BOOT_SOUNDS[0]:#x}',
                      S_VAL_=f'{M8K_BOOT_SOUNDS[1]:#x}', S_OK_=f'{M8K_BOOT_SOUNDS[2]:#x}', VER_U_=str(BOOT_VER['u']), CLUT_X_=str(V['clut']), CLUT_Y_=str(V['clut_y']),
                      FONT_X_=str(V['font'][0]), FONT_Y_=str(V['font'][1]), BOX_X_=str(V['box'][0]), BOX_Y_=str(V['box'][1]),
@@ -8470,18 +9070,21 @@ def m8k_overlay(mus_apply, workdir=None, base=M8K_BASE):
                      PI_H_=str(boot_pv()[2][3]), PIC_W_=str(ENE_PIC['size'] // 2), PIC_H_=str(ENE_PIC['size']),
                      PIC0_X_=str(V['pic'][0][0]), PIC0_Y_=str(V['pic'][0][1]), PIC1_X_=str(V['pic'][1][0]),
                      PIC1_Y_=str(V['pic'][1][1]), CDX_=str(V['cd_clut'][0]), CDY_=str(V['cd_clut'][1]),
-                     CD_H_=str(CD_PIC['size'] // 2), CD_STEP_=str(M8K_BOOT_CD_STEP)).items():
+                     CD_H_=str(CD_PIC['size'] // 2), CD_STEP_=str(M8K_BOOT_CD_STEP), LOGO_H_=str(boot_version_pics()[0].shape[0]),
+                     LOGO_Y_=str((ENE_PIC['size'] - boot_version_pics()[0].shape[0]) // 2)).items():
         src = src.replace('@' + k[:-1] + '@', v)
     assert '@' not in src
     data, sy = m7_compile([('ticker.c', src)], 'ticker', base,
                           dict(render_rest=0x800F96C0, add_prim=0x800D313C, load_image=0x800D3E84, sound_centered=0x800FD100,
-                               yield_=PSX_YIELD, mus_apply=mus_apply, file_load=0x800FB7A4, load_done=PSX_LOAD_DONE),
+                               yield_=PSX_YIELD, mus_apply=mus_apply, file_load=0x800FB7A4, load_done=PSX_LOAD_DONE, obj_delete=PSX_OBJ_DELETE,
+                               obj_anim=PSX_OBJ_ANIM, psx_stream=PSX_STREAM, vab_close=PSX_VAB_CLOSE),
                           'tk_frame', workdir and os.path.join(workdir, 'm8k_ticker'))
     assert sy['tk_frame'] == base and base + len(data) <= M8K_PRIMS, 'ticker overlay'
     out = bytearray(data)
     def put(sym, words, fmt):
         o = sy[sym] - base; b = struct.pack(f'<{len(words)}{fmt}', *words); out[o:o + len(b)] = b
-    put('img_ps', ps, 'H'); put('img_sat', sa, 'H'); put('img_hint', hint, 'H'); put('boot_vfe', [0] * 6, 'I')
+    put('img_ps', ps, 'H'); put('img_sat', sa, 'H'); put('img_hint', hint, 'H'); put('boot_vfe', [0] * 6, 'I'); put('boot_labo', [0] * 5 * JP_SWITCH_N, 'I')
+    put('boot_jmus', [0] * (JP_MUS_N // 4), 'I'); put('boot_jspu', [0], 'I'); put('title_voice_w', [0] * 4, 'I')
     return bytes(out), sy
 
 def m8k_demo_tail(demo_len, workdir=None):
@@ -8492,25 +9095,42 @@ def m8k_demo_tail(demo_len, workdir=None):
     ovl, sy = m8k_overlay(resident_block(workdir)[1]['mus_apply'], workdir, base)
     vf = (sy['boot_vfe'] - PSX_FILETAB + 11) // 12                 # the boot data's virtual file entry (inside boot_vfe)
     return out + ovl, dict(tk_frame=base, tk_ovl_size=len(ovl), boot_screen=sy['boot_screen'], boot_vf=vf,
-                           boot_vf_off=len(out) + PSX_FILETAB + 12 * vf - base)
+                           title_rec3=sy['title_rec3'], boot_vf_off=len(out) + PSX_FILETAB + 12 * vf - base, boot_labo_off=len(out) + sy['boot_labo'] - base,
+                           boot_jmus_off=len(out) + sy['boot_jmus'] - base, boot_jspu_off=len(out) + sy['boot_jspu'] - base,
+                           tv_off=len(out) + sy['title_voice_w'] - base, title_voice=sy['title_voice'])
 
-def patch_m8_ticker(disc, lba, workdir=None):
+def patch_m8_ticker(disc, lba, workdir=None, jp=None):
     """M8t4 / item 11: the ticker and boot-screen code appended to DEMO.BIN (patch_m7a's, disc.m7_demo; after the M7
     code), DEMO.BIN written to a PSX_DEMO_SLOT_M8K-sector slot at the free sectors at `lba` (file-table entry 8 and its
     ISO record), the stage-select render call repointed to tk_frame. The init's stream of file 0x72 stays the game's.
-    The boot screen's data (boot_data()) follows the slot; DEMO.BIN's virtual entry
+    The boot screen's data (boot_data(jp): jp = the JP PSX Track 1 or None) follows the slot; DEMO.BIN's virtual entry
     boot_vf points at it."""
     rd = lambda a: disc.exe_words(a, 1)[0]
     assert fp(rd(M8K_INIT_CALL)) == M8K_INIT_FP and fp(rd(M8K_RENDER_CALL)) == M8K_RENDER_FP, 'stage-select calls'
+    assert fp(rd(M8K_REC3_CALL)) == M8K_REC3_FP and rd(M8K_REC3_CALL) == 3 << 26 | (PSX_OBJ_DELETE >> 2) & 0x3FFFFFF, 'title record 3 delete'
+    assert all(fp(rd(a)) == f for a, f in M8K_REC_ALL), 'title init: record 3 branch'
     e = disc.file_entry(PSX_DEMO_FILE)
     demo = disc.m7_demo                          # DEMO.BIN as patch_m7a built it (not written to the original slot)
+    m7len = len(demo)
     tail, info = m8k_demo_tail(len(demo), workdir)
-    bdata, binfo = boot_data()
+    bdata, binfo = boot_data(jp)
     blba = lba + PSX_DEMO_SLOT_M8K
     o = len(demo) + info['boot_vf_off']
     demo = demo + tail
     assert demo[o:o + 12] == bytes(12)
     demo = demo[:o] + struct.pack('<3I', blba, len(bdata), 0) + demo[o + 12:]
+    jfiles = jp_logo_files(jp) if jp else None             # README item 15: the JP-logo files after the boot data
+    if jfiles:
+        ol = len(demo) - len(tail) + info['boot_labo_off']; assert demo[ol:ol + 20 * len(jfiles)] == bytes(20 * len(jfiles))
+        jlba = l_ = blba + (len(bdata) + 2047) // 2048; words = []
+        for name, (b_, i_) in jfiles:
+            rl_, ro_, ext_, sz_ = disc.iso_record(name)
+            li = [i for i in range(PSX_FILE_COUNT) if disc.file_entry(i)[:2] == (ext_, sz_)]; assert len(li) == 1, name
+            words += [PSX_FILETAB + 12 * li[0], ext_, sz_, l_, len(b_)]; l_ += (len(b_) + 2047) // 2048
+        demo = demo[:ol] + struct.pack(f'<{len(words)}I', *words) + demo[ol + 4 * len(words):]
+    to_ = m7len + info['tv_off']; assert demo[to_:to_ + 16] == bytes(16)   # the title's voice (with JAPANESE its 2nd line)
+    demo = demo[:to_] + struct.pack('<4I', *title_voice_words(disc, jp)) + demo[to_ + 16:]
+    disc.exe_write_words(M8K_TITLE_VOICE, [3 << 26 | (info['title_voice'] >> 2) & 0x3FFFFFF, m_r(3, 0, 4, 0, 0x21), 0, 0, 0])   # jal title_voice; addu a0, v1, zero
     slot = PSX_DEMO_SLOT_M8K * 2048
     assert len(demo) <= slot, f'DEMO.BIN grows to {len(demo):#x}'
     nsec = place_file(disc, lba, demo + bytes(slot - len(demo)))
@@ -8519,8 +9139,17 @@ def patch_m8_ticker(disc, lba, workdir=None):
     assert ext == e[0]
     disc.write(rl, ro + 2, struct.pack('<I', lba) + struct.pack('>I', lba) + struct.pack('<I', len(demo)) + struct.pack('>I', len(demo)))
     disc.exe_write_words(M8K_RENDER_CALL, [3 << 26 | (info['tk_frame'] >> 2) & 0x3FFFFFF])
+    disc.exe_write_words(M8K_REC3_CALL, [3 << 26 | (info['title_rec3'] >> 2) & 0x3FFFFFF])   # item 15: the logo's subtitle
+    for a, f in M8K_REC_ALL: disc.exe_write_words(a, [0])          # title_rec3 for every record (the logo's stripe too)
     bsec = place_file(disc, blba, bdata)
-    info.update(demo_lba=lba, tk_sectors=nsec + bsec, tk_demo_size=len(demo), boot_lba=blba, **binfo)
+    if jfiles:
+        l_ = jlba
+        for name, (b_, i_) in jfiles:
+            bsec += place_file(disc, l_, b_); info['jp_' + os.path.basename(name)[:-4].lower()] = (l_, len(b_)); l_ += (len(b_) + 2047) // 2048
+        info.update(**{'jp_labo_' + k: v for k, v in jfiles[0][1][1].items()}, **{'jp_logo_' + k: v for k, v in jfiles[1][1][1].items()})
+    info.update(demo_lba=lba, tk_sectors=nsec + bsec, tk_demo_size=len(demo), boot_lba=blba, **binfo,
+                jsw_row=m7len + info['boot_labo_off'] + 20 * len(JP_LOGO_FILES), jmus_at=m7len + info['boot_jmus_off'],
+                jspu_at=m7len + info['boot_jspu_off'])   # step 2's words (patch_jp_sound)
     return info
 
 def sat_ill_image(n):
@@ -8554,7 +9183,7 @@ M7E_MUSIC_VF = 0x801E4658            # = PSX_FILETAB + 12 * (vf0 + 0x46); entrie
 # and bgm_sel right after them; the two ports' play_bgm calls go to bgm_sel, which copies the version the level's
 # other music uses (the file-table entry of Stage Boss Appear's music: a converted Saturn bank or the PSX file) into
 # the 0x46 / 0x48 entry before play_bgm. The Bonus Mode overlay (above the first four entries) never plays them.
-BGM_VF_N = 8
+BGM_VF_N = 14                        # + README items 14-16: 0x46 PSX / Saturn, 0x48 PSX / Saturn, 0x47, 0x49 with JAPANESE
 BGM_SEL = (M7E_MUSIC_VF + 12 * BGM_VF_N + 15) & ~15   # .text is 16-aligned
 SAT_PLAY_BGM = 0x0600C610            # Saturn play_bgm (helper map: PSX_PLAY_BGM)
 for _spec in (WOOD_SPEC, CUT_SPEC): _spec['helper_addr'] = {SAT_PLAY_BGM: BGM_SEL}
@@ -8564,11 +9193,18 @@ typedef unsigned char u8; typedef unsigned int u32;
 #define REF     (*(volatile u32 *)REF_)         /* LBA in the file-table entry of Stage Boss Appear's music (item 11 sets it) */
 #define SATBASE (*(volatile u32 *)SATBASE_)     /* item 11: first LBA of the converted Saturn banks */
 #define BANK    (*(volatile u8 *)BANK_)         /* loaded music number (0xFF = none) */
+#define VER     (*(volatile u8 *)VER_)          /* CUSTOMIZE MODE's version: 1 = JAPANESE (then the entries after the */
+static void sel(u32 m, volatile u32 *s)         /* pairs: 0x46 / 0x48 PSX / Saturn, then 0x47, 0x49, Japanese lines) */
+{
+  volatile u32 *e = VF + 3 * m;
+  if (e[0] != s[0]) { e[0] = s[0]; e[1] = s[1]; e[2] = s[2]; if (BANK == N0_ + m) BANK = 0xFF; }
+}
 u32 bgm_sel(u32 n, u32 b, u32 c, u32 d)
 {
-  if (n == N0_ || n == N0_ + 2) {
-    volatile u32 *e = VF + 3 * (n - N0_), *s = VF + 12 + 3 * (n - N0_ + (REF >= SATBASE));
-    if (e[0] != s[0]) { e[0] = s[0]; e[1] = s[1]; e[2] = s[2]; if (BANK == n) BANK = 0xFF; }
+  if (n >= N0_ && n < N0_ + 4) {
+    u32 m = n - N0_, j = VER ? 4 : 0;
+    if (!(m & 1)) sel(m, VF + 12 + 3 * (j + m + (REF >= SATBASE)));
+    if (j) sel(m | 1, VF + 36 + 3 * (m >> 1));   /* the boss's theme too: its Japanese lines */
   }
   return ((u32 (*)(u32, u32, u32, u32))PLAY_)(n, b, c, d);
 }
@@ -8581,7 +9217,8 @@ def bgm_sel_blob(workdir=None):
     assert len(ref) == 1
     src = BGM_SEL_C
     for k, v in dict(VF_=f'{M7E_MUSIC_VF:#x}', REF_=f'{PSX_FILETAB + 12 * (0x17 + ref[0]):#x}', N0_=f'{PSX_BGM_FIRST_NEW:#x}',
-                     SATBASE_=f'{MUS_DATA + MUS_SATBASE:#x}', BANK_=f'{PSX_BANK_NUM:#x}', PLAY_=f'{PSX_PLAY_BGM:#x}').items():
+                     SATBASE_=f'{MUS_DATA + MUS_SATBASE:#x}', BANK_=f'{PSX_BANK_NUM:#x}', PLAY_=f'{PSX_PLAY_BGM:#x}',
+                     VER_=f'{MUS_DATA + MUS_V:#x}').items():
         src = src.replace(k, v)
     wd = os.path.join(workdir, 'bgm_sel') if workdir else tempfile.mkdtemp(prefix='mm8bgm_')
     os.makedirs(wd, exist_ok=True)
@@ -9842,7 +10479,9 @@ def m7d_letter():
 # inaudible, but the md5 differs); the PSX audio tracks are copied into the output as the user gave them. The md5
 # of the image the tested toolchain produces is RELEASE_OUT_MD5; another compiler build may give a different (still valid) image.
 RELEASE_VERSION = '1.0.0'
-RELEASE_IN_MD5 = {'psx': '4e9e6dcf27ea0e15c5f4d1f93c800378', 'sat': 'a4d575cd681b7d7c88b45d639ed7ffb7'}
+RELEASE_IN_MD5 = {'psx': '4e9e6dcf27ea0e15c5f4d1f93c800378', 'sat': 'a4d575cd681b7d7c88b45d639ed7ffb7',
+                  'jp': '344c936c22eae6366af2ba77ddab2a29',   # jp: Rockman 8: Metal Heroes (Japan), optional
+                  'jpsat': 'afa3fc604ddbcb5783f778d2634c5064'}   # jpsat: the same on the Saturn, optional (with jp)
 RELEASE_AUDIO_MD5 = {'psx': {2: 'a75dcbb5c831a966c47563e7ea4150c9', 3: '2d7b5e8e94a91bf5423b2356f6a34863'},
                      'sat': {2: 'a2201327867523e4e31de62c445e2996'}}
 RELEASE_OUT_MD5 = 'cf66669708e23f3eb3d0de5b7579996c'
@@ -9908,12 +10547,16 @@ def disc_kind(track):
 
 RELEASE_NOTES = []                     # audio tracks that differ from the Redump dump (find_disc), repeated at the end
 
-RELEASE_DISC_NAMES = {'psx': 'Mega Man 8 (USA) for PlayStation (SLUS-00453)', 'sat': 'Mega Man 8 (USA) for Sega Saturn (T-1216H)'}
+RELEASE_DISC_NAMES = {'psx': 'Mega Man 8 (USA) for PlayStation (SLUS-00453)', 'sat': 'Mega Man 8 (USA) for Sega Saturn (T-1216H)',
+                      'jp': 'Rockman 8: Metal Heroes (Japan) for PlayStation (SLPS-00630)',
+                      'jpsat': 'Rockman 8: Metal Heroes (Japan) for Sega Saturn (T-1214G)'}
 
 def find_disc(kind, path):
-    """The disc of `kind` ('psx' / 'sat', the US discs) in `path`: a .cue file, or a folder holding its .cue and .bin
-    files (searched with subfolders). Returns (cue, tracks); every problem ends with a message for the user."""
-    other = {'psx': 'sat', 'sat': 'psx'}[kind]; label = {'psx': 'PlayStation', 'sat': 'Saturn'}
+    """The disc of `kind` ('psx' / 'sat' = the US discs, 'jp' / 'jpsat' = the Japanese PlayStation / Saturn disc) in `path`: a .cue file,
+    or a folder holding its .cue and .bin files (searched with subfolders). Returns (cue, tracks); every problem ends
+    with a message for the user."""
+    other = {'psx': 'sat', 'sat': 'psx', 'jp': 'sat', 'jpsat': 'psx'}[kind]
+    label = {'psx': 'PlayStation', 'sat': 'Saturn', 'jp': 'Japanese PlayStation', 'jpsat': 'Japanese Saturn'}
     if not os.path.exists(path):
         raise SystemExit(f'Folder not found: {path}\n  Copy the folder holding the {label[kind]} disc (its .cue and .bin files) into '
                          f'"{os.path.dirname(path) or "."}" and rename it to "{os.path.basename(path)}".')
@@ -9937,14 +10580,14 @@ def find_disc(kind, path):
         m = _md5_range(tr[0]['file'], tr[0]['start'], tr[0]['end'])
         if m == RELEASE_IN_MD5[kind]:
             notes = check_audio_tracks(c, tr, RELEASE_AUDIO_MD5[kind]) if kind in RELEASE_AUDIO_MD5 else []
-            print(f'  found {RELEASE_DISC_NAMES[kind]} (Track 1 md5 OK' + (', audio tracks OK)' if not notes else ')'))
+            print(f'  found {RELEASE_DISC_NAMES[kind]} (Track 1 md5 OK' + (', audio tracks OK)' if kind in RELEASE_AUDIO_MD5 and not notes else ')'))
             for n in notes:
                 print(f'  note: {n}'); RELEASE_NOTES.append(f'{RELEASE_DISC_NAMES[kind]}: {n}')
             return c, tr
         notes.append(f'  {c}: Track 1 md5 is {m}, expected {RELEASE_IN_MD5[kind]}: a different version or region, '
                      'or a modified/bad dump')
     raise SystemExit('\n'.join([f'\nCould not find {RELEASE_DISC_NAMES[kind]} in {path}:'] + notes +
-                                ['  The builder needs a Redump-style BIN/CUE of the US disc (see the instructions).']))
+                                ['  The builder needs a Redump-style BIN/CUE of the ' + ('Japanese' if kind in ('jp', 'jpsat') else 'US') + ' disc (see the instructions).']))
 
 def check_audio_tracks(cue, tr, expect):
     """Check a disc's audio tracks against the Redump tracks (`expect` = {track number: md5}, from RELEASE_AUDIO_MD5).
@@ -10037,6 +10680,8 @@ def release_build(discs, out_dir, keep_work=False):
             if t['start'] == 0 and t['end'] == os.path.getsize(t['file']): return t['file']
             p = os.path.join(tmp, name); _copy_range(t['file'], t['start'], t['end'], p); return p
         psx_t1, sat_t1 = track1(ptr, 'psx_track1.bin'), track1(st, 'sat_track1.bin')
+        jp_t1 = track1(discs['jp'][1], 'jp_track1.bin') if discs.get('jp') else None
+        jps_t1 = track1(discs['jpsat'][1], 'jpsat_track1.bin') if discs.get('jpsat') else None
         for i, (side, src) in enumerate((('sat', sat_t1), ('psx', psx_t1))):
             progress('read', i, 2, 'Reading the discs')
             d = os.path.join(WORK, side); os.makedirs(d, exist_ok=True)
@@ -10057,9 +10702,9 @@ def release_build(discs, out_dir, keep_work=False):
         tempfile.tempdir = tmp             # the compiler's scratch folders go into tmp and are removed with it
         with build_cache():
             banks = sat_music_banks_parallel(_music_bank_jobs(), tmp)
-            build_image(psx_t1, out_t1, saturn_music=banks)
+            build_image(psx_t1, out_t1, saturn_music=banks, jp=jp_t1, jp_sat=jps_t1)
             progress('check', 0, 1, 'Checking the new image')
-            check_build(psx_t1, out_t1, saturn_music=banks)
+            check_build(psx_t1, out_t1, saturn_music=banks, jp=jp_t1, jp_sat=jps_t1)
         progress('write', 0, len(ptr), 'Writing the tracks')
         lines = [f'FILE "{t1_name}" BINARY', f'  TRACK 01 {ptr[0]["mode"]}', '    INDEX 01 00:00:00']
         tf = lambda b: '%02d:%02d:%02d' % (b // 2352 // 75 // 60, b // 2352 // 75 % 60, b // 2352 % 75)
@@ -10088,12 +10733,21 @@ def release_main(argv=None):
     dd = os.environ.get('MM8_DISCS', 'discs')
     ap.add_argument('--psx', default=os.path.join(dd, 'psx'), help='US PlayStation disc: its .cue or a folder holding it (default: discs/psx)')
     ap.add_argument('--sat', default=os.path.join(dd, 'sat'), help='US Saturn disc: its .cue or a folder holding it (default: discs/sat)')
+    ap.add_argument('--jp', default=os.path.join(dd, 'jp'), help='Japanese PlayStation disc (optional, for the Japanese version): its .cue or a folder holding it (default: discs/jp)')
+    ap.add_argument('--jp-sat', default=os.path.join(dd, 'jpsat'), help="Japanese Saturn disc (optional, with the Japanese PlayStation disc: Wood Man's and Cut Man's Japanese lines): its .cue or a folder holding it (default: discs/jpsat)")
     ap.add_argument('--out', default=os.environ.get('MM8_OUTPUT', 'output'), help='folder for the finished bin/cue (default: ./output)')
     ap.add_argument('--keep-work', action='store_true', help='keep the extracted disc files in $MM8_WORK')
     a = ap.parse_args(argv)
     print(f'{RELEASE_NAME} v{RELEASE_VERSION} builder\n')
     print('Looking for the discs ...', flush=True)
     discs = {'psx': find_disc('psx', a.psx), 'sat': find_disc('sat', a.sat)}
+    if os.path.isdir(a.jp) and any(f.lower().endswith('.cue') for r, _, fs in os.walk(a.jp) for f in fs) or a.jp.lower().endswith('.cue'):
+        discs['jp'] = find_disc('jp', a.jp)            # optional: without it the Japanese version stays locked
+    else: print('  no Japanese disc given: the Japanese version will be locked')
+    has_cue = lambda p: os.path.isdir(p) and any(f.lower().endswith('.cue') for r, _, fs in os.walk(p) for f in fs) or p.lower().endswith('.cue')
+    if discs.get('jp') and has_cue(a.jp_sat):
+        discs['jpsat'] = find_disc('jpsat', a.jp_sat)  # optional: Wood Man's / Cut Man's Japanese recordings
+    elif discs.get('jp'): print("  no Japanese Saturn disc given: five of Wood Man's / Cut Man's lines stay English in the Japanese version")
     if os.path.isdir(os.path.join(WORK, 'sat')) or os.path.isdir(os.path.join(WORK, 'psx')):
         raise SystemExit(f'{WORK} already holds extracted discs; give MM8_WORK an empty folder')
     os.makedirs(WORK, exist_ok=True)
