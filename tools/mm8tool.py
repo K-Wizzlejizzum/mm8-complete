@@ -316,6 +316,11 @@ PSX_EXE_LBA = 23
 PSX_FREE_LBA = (141946, 142095)      # empty Form-1 sectors at the end of track 1 (142095 has a ripper-quirk ECC: not used)
 PSX_TRACK1_SECTORS = 142096
 PSX_EXTEND_SECTORS = 2048             # sectors added to track 1 by extend_track1 (1024 for Cut Man + 1024 for Bonus Mode)
+PSX_ZNULL_TRACK = 3                   # CD track of ZNULL.DAT (silence, read by nothing): left off the release (drop_znull)
+SILENT_TAIL_SECTORS = 150 + 300       # the release's last track instead: a 2-s pregap + 4 s of digital silence (the
+                                      # CD minimum). Read by nothing, but a disc whose last track is the ending song never
+                                      # starts it on an XStation (the credits wait for Play forever); with any track after
+                                      # it, the song plays. Not in the ISO directory (no file of the game names it).
 PSX_END1_FILE = 138                   # file-table entry of END1.DA (CD audio track 2); played via 0x800FC78C only
 
 def _bcd(v):
@@ -2234,6 +2239,7 @@ ENE_STAGE_CALL, ENE_LOADER = 0x80100CB8, 0x801014E8   # stage start: jal loader 
 ENE_DEMO_CALL, ENE_DEMO_INIT = 0x800FF364, 0x8011D528 # title sub-state 5: jal demo init (nop), after PDEMO is in RAM
 PSX_STAGE_DEST = 0x80137850                            # dest table of the stage PACs (chunk type -> RAM)
 ENE_LIST, ENE_DEMO_REC = 0x801C2B3C, 0x80060000        # its entries 0x0A (the list) and 0x11 (the demo record)
+JPN_TEXT = 0x800A0000                                  # its entry 0x12: the stage text (README items 14-16, step 5)
 ENE_KEEP = {'STAGE08': {0x63}, 'STAGE08B': {0x63}, 'STAGE09': {0x62}}   # Saturn P2 types kept: Wood Man, Cut Man
 ENE_DROP = {'STAGE05': {0x22}, 'STAGE05B': {0x22}}                      # PSX P2 types dropped: the bat's entry
 ENE_P3 = {st: {0x13} for st in ('STAGE03', 'STAGE03B', 'PDEMO03')}       # P3 types swapped too: Tengu Man's platforms
@@ -2321,13 +2327,15 @@ def ene_demo_data(st):
     return out
 
 def ene_asm(L, rec):
-    """Item 13's resident code for ENE_BASE: ene_stage (the stage start's loader call: loader, then ene_list),
+    """Item 13's resident code for ENE_BASE: ene_stage (the stage start's loader call: loader, then ene_list, then
+    step 5's jpn_apply),
     ene_demo (the demo init call: ene_list and, with the PSX enemies, the PSX's demo record unpacked into `rec`, then the
     demo init), ene_list (with the PSX enemies, the difference at the end of the L-byte list applied once: removals
     forward, then the added records merged in from the end; returns v0 = 1 with the PSX enemies)."""
     v = dict(MUS_HI=hi_lo(MUS_DATA)[0], MUS_E=hi_lo(MUS_DATA)[1] + ENE_E, LIST_HI=hi_lo(ENE_LIST)[0], LIST_LO=hi_lo(ENE_LIST)[1],
              REC_HI=hi_lo(rec)[0], REC_LO=hi_lo(rec)[1], LOADER=ENE_LOADER, INIT=ENE_DEMO_INIT, LEN=L,
-             DATA=ENE_DEMO_DATA, STATE=M8D_STATE, NST=(M8D_SAVE - M8D_STATE) // 4, RAW=M8D_RAW, GAME=M8D_GAME)
+             DATA=ENE_DEMO_DATA, STATE=M8D_STATE, NST=(M8D_SAVE - M8D_STATE) // 4, RAW=M8D_RAW, GAME=M8D_GAME,
+             MUS_V=hi_lo(MUS_DATA)[1] + MUS_V, TXT_HI=hi_lo(JPN_TEXT)[0], MAGIC=JPN_MAGIC)
     t = r'''
     .set noreorder
     .set noat
@@ -2339,6 +2347,8 @@ ene_stage:
     jal   LOADER
     nop
     jal   ene_list
+    nop
+    jal   jpn_apply
     nop
     lw    $ra, 16($sp)
     addiu $sp, $sp, 24
@@ -2460,6 +2470,40 @@ ene_list:
     sw    $v1, 4($a1)
 7:  ori   $v0, $zero, 1
 8:  jr    $ra
+    nop
+    .globl jpn_apply
+jpn_apply:                       # JAPANESE: the stage text's name records (jpn_chunk) written over the loaded text
+    lui   $t0, MUS_HI
+    lbu   $t0, MUS_V($t0)
+    lui   $t1, TXT_HI
+    beqz  $t0, 9f
+    nop
+    lhu   $t2, 0($t1)            # the table's size = the first entry's offset
+    nop
+    addu  $t2, $t1, $t2
+    lhu   $t2, -2($t2)           # the last entry = the records
+    nop
+    addu  $t2, $t1, $t2
+    lhu   $t3, 0($t2)
+    ori   $t4, $zero, MAGIC
+    bne   $t3, $t4, 9f
+    addiu $t2, $t2, 4            # (magic, the original size)
+1:  lhu   $t3, 0($t2)            # record: offset, length, bytes (padded to a halfword)
+    lhu   $t4, 2($t2)
+    addiu $t2, $t2, 4
+    beqz  $t4, 9f
+    addu  $t3, $t1, $t3
+2:  lbu   $t5, 0($t2)
+    addiu $t2, $t2, 1
+    addiu $t4, $t4, -1
+    sb    $t5, 0($t3)
+    bnez  $t4, 2b
+    addiu $t3, $t3, 1
+    addiu $t2, $t2, 1
+    addiu $t5, $zero, -2
+    b     1b
+    and   $t2, $t2, $t5
+9:  jr    $ra
     nop
 '''
     for k in sorted(v, key=len, reverse=True): t = re.sub(r'\b%s\b' % k, str(v[k]), t)
@@ -3031,7 +3075,7 @@ def resident_writes(disc, tengu, sat, boot_screen, workdir=None):
             (MUS_TITLE_CALL, w([jal(sy['title_bgm'])])), (MUS_SS_CALL, w([jal(sy['ss_bgm'])])), (MUS_DUO_SET, w([jal(sy['duo_set'])]))]
     # item 13: its code over EXE code nothing reaches, the stage start's loader call and the demo init call pointed at it
     assert fp(disc.exe_read(ENE_AREA[0], ENE_AREA[1] - ENE_AREA[0])) == ENE_FP, 'item 13 code area'
-    assert rd(PSX_STAGE_DEST + 4 * 0xA) == ENE_LIST and rd(PSX_STAGE_DEST + 4 * 0x11) == ENE_DEMO_REC
+    assert rd(PSX_STAGE_DEST + 4 * 0xA) == ENE_LIST and rd(PSX_STAGE_DEST + 4 * 0x11) == ENE_DEMO_REC and rd(PSX_STAGE_DEST + 4 * 0x12) == JPN_TEXT
     assert rd(ENE_STAGE_CALL) == jal(ENE_LOADER) and rd(ENE_STAGE_CALL + 4) == 0
     assert rd(ENE_DEMO_CALL) == jal(ENE_DEMO_INIT) and rd(ENE_DEMO_CALL + 4) == 0
     L = len(pac_chunks('psx', 'STAGE00')[0xA])
@@ -3235,7 +3279,9 @@ def build_image(src_bin, out_bin, workdir=None, extra_patches=(), saturn_music=N
     cw_jp = jp_cw_banks(jp, jp_sat) if jp else None                       # and Wood Man's / Cut Man's music (jp_sat optional)
     jsec = jp_sound_sectors(jp, sat_jp) + sum(sectors(len(b)) for b in cw_jp.values()) if jp else 0
     ext = PSX_EXTEND_SECTORS + -(-(sum(sectors(len(b)) for b in saturn_music.values()) + jsec + SAT_MUSIC_SPARE) // 1024) * 1024
+    if jp: ext += -(-jp_movie_sectors(jp) // 1024) * 1024                 # step 3: the JP movies (rounded on their own)
     extend_track1(disc, ext)
+    drop_znull(disc)                                                      # step 3: the new disc layout
     assert disc.file_entry(PSX_STAGE08_FILE) == PSX_STAGE08_ENTRY, 'unexpected STAGE08 table entry (already patched?)'
     nxt = disc.free[0]
     progress('build', 0, 6, 'Building the image')
@@ -3316,6 +3362,11 @@ def build_image(src_bin, out_bin, workdir=None, extra_patches=(), saturn_music=N
         nxt += js['jp_snd_sectors']; info.update(js)
         ents = struct.pack(f'<{3 * len(JP_CW_ORDER)}I', *[x for k in JP_CW_ORDER for x in (*js['jp_cw'][k], 4)])
         for ol in (info['new_lba'], info['ovl09_lba']): disc.write(ol, info['vf_off'] + 96, ents)
+        bj = struct.pack('<12I', *[x for k in JP_CW_BONUS for x in (*js['jp_cw'][k], 4)])   # Bonus Mode's JP 0x46-0x49
+        disc.write(info['m7_bonus_lba'], info['m7_music_vf_off'] + 48, bj)
+        jm = patch_jp_movies(disc, nxt, jp, m8k); nxt += jm['jp_movie_sectors']; info.update(jm)   # step 3: the movies
+        je = patch_jp_ending(disc, nxt, jp, m8k); nxt += je['jp_end_sectors']; info.update(je)     # step 4: the ending
+        info.update(patch_jp_names(disc, jp, m8k))                                          # step 5: the names in the dialogue
     info.update(patch_resident(disc, (m8t['tengu_lba'], m8t['tengu_size']), sat, m8k['boot_screen'], workdir))   # resident code: water dispatcher, item 11
     info.update({'m8w_' + k if not k.startswith('m8w') else k: v for k, v in m8w.items()})
     info.update(patch_music_spu_low(disc))
@@ -3342,7 +3393,7 @@ def _check_build_sectors(new_bin, orig_bin):
     last = len(o) // S - 1; ins = (len(n) - len(o)) // S; assert ins > PSX_EXTEND_SECTORS and ins % 1024 == 0
     assert len(n) == len(o) + ins * S
     bcd = lambda v: (v // 10) << 4 | v % 10
-    changed = 0; to_fix = []
+    changed = 0; to_fix = []; form2 = []
     for k in range(len(n) // S):
         sec = n[k * S:(k + 1) * S]; m = k + 150
         src = o[k * S:(k + 1) * S] if k < last else (None if k < last + ins else o[(k - ins) * S:(k - ins + 1) * S])
@@ -3352,7 +3403,7 @@ def _check_build_sectors(new_bin, orig_bin):
         if src is not None and k >= last:
             assert sec[16:] == src[16:], k              # track 1's last sector (ripper-quirk ECC): moved unchanged
             continue
-        assert sec[18] & 0x20 == 0, f'Form 2 sector {k}'
+        if sec[18] & 0x20: form2.append(k); continue     # only the JP movies' audio (_check_jp_movies)
         to_fix.append((k, sec))
     for (k, sec), fixed in zip(to_fix, fix_m2f1_many([x for _, x in to_fix])):
         assert fixed == sec, f'EDC/ECC sector {k}'
@@ -3380,7 +3431,7 @@ def _check_build_sectors(new_bin, orig_bin):
     assert next(iter(vf[('pair', 1)]))[0] >= disc.exe_words(MUS_DATA + MUS_SATBASE, 1)[0] > next(iter(vf[('pair', 0)]))[0]
     jvf = [next(iter(vf[('jp', k)])) for k in range(BGM_VF_N - 8)]
     vf = {m: e for m, e in vf.items() if not isinstance(m, tuple)}
-    out = dict(sectors_checked=changed, music={hex(m): next(iter(e)) for m, e in sorted(vf.items())}, jp_vf=jvf)
+    out = dict(sectors_checked=changed, music={hex(m): next(iter(e)) for m, e in sorted(vf.items())}, jp_vf=jvf, form2=form2)
     tg = find_m8_tengu_bank(disc)                    # M8t3: the Saturn Tengu Man bank = a fresh build; the music-5
     assert tg is not None, 'Saturn Tengu Man bank'   # entry is the PSX's (default) or points at that bank
     e5 = disc.file_entry(PSX_TENGU_FILE)
@@ -3396,12 +3447,16 @@ def _check_build_layout(S, disc, ins, n, orig_bin, out):
     od = RawDisc(orig_bin); pv = lambda d: struct.unpack('<I', d.read(16, 84)[80:84])[0]
     lba138 = disc.file_entry(PSX_END1_FILE)[0]
     assert lba138 == len(n) // S + 150 == disc.iso_record('END1.DA')[2] == od.file_entry(PSX_END1_FILE)[0] + ins, 'END1.DA position'
-    assert disc.iso_record('ZNULL.DAT')[2] == od.iso_record('ZNULL.DAT')[2] + ins and pv(disc) == pv(od) + ins, 'track 3 / PVD size'
+    try: disc.iso_record('ZNULL.DAT'); assert False, 'ZNULL.DAT record'          # step 3: track 3 left off
+    except KeyError: pass
+    rl_, ro_ = od.iso_record('ZNULL.DAT')[:2]
+    assert not any(disc.read(rl_, 2048)[ro_:]), 'root directory without ZNULL.DAT'
+    assert pv(disc) == lba138 + -(-disc.iso_record('END1.DA')[3] // 2048) == od.iso_record('ZNULL.DAT')[2] - 150 + ins, 'PVD size'
     out['end1_lba'] = lba138
     for st in m8p_stages():                              # M8 items 1/2: chunk 0x0A = the Saturn's list; other chunks
         ext, sz, chunks = pac_locate(disc, f'STDATA/{st}.PAC'); oe, osz, _ = pac_locate(od, f'STDATA/{st}.PAC')
         t, off, cn = next(c for c in chunks if c[0] == 0xA)
-        new_pac = disc.read(ext, sz)
+        new_pac = jpn_unpac(disc.read(ext, sz))         # (with the JP disc the text carries step 5's records: _check_jp_names)
         assert new_pac[off:off + cn] == m8p_chunk(st), st
         assert m5_bolt19() not in new_pac[off:off + cn], st
         if st in M8WC_STAGES:                            # (item 8: rebuilt with the caustic backdrop, same size and LBA)
@@ -3455,7 +3510,7 @@ def _check_build_patches(demo_tail, disc, od, out, saturn_music, tg, vf, jp=None
     assert disc.read(e8[0] + PSX_DEMO_SLOT_M8K, len(bdata)) == bdata, 'boot data'
     tail = tail[:vo] + demo[m7len + vo:m7len + vo + 12] + tail[vo + 12:]
     nw_ = 5 * JP_SWITCH_N; lo_ = ti['boot_labo_off']; lw_ = struct.unpack_from(f'<{nw_}I', demo, m7len + lo_)
-    jm_, js_ = ti['boot_jmus_off'], ti['boot_jspu_off']
+    jm_, js_, jc_ = ti['boot_jmus_off'], ti['boot_jspu_off'], ti['jcred_off']
     if jp:                                                 # README item 15: the JP-logo files and their switch
         jl_ = e8[0] + PSX_DEMO_SLOT_M8K + (len(bdata) + 2047) // 2048
         for k_, (name, (b_, i_)) in enumerate(jp_logo_files(jp)):
@@ -3464,12 +3519,18 @@ def _check_build_patches(demo_tail, disc, od, out, saturn_music, tg, vf, jp=None
                 and (w_[0] - PSX_FILETAB) % 12 == 0 and tuple(ent_) == disc.iso_record(name)[2:] \
                 and disc.read(jl_, len(b_)) == b_, 'JP file ' + name
             jl_ += (len(b_) + 2047) // 2048
-        out.update(_check_jp_sound(disc, jp, saturn_music, lw_[-5:], demo[m7len + jm_:m7len + jm_ + JP_MUS_N],
-                                   struct.unpack_from('<I', demo, m7len + js_)[0], jp_sat, out.pop('jp_vf')))
-    else: assert out.pop('jp_vf') == [(0, 0, 0)] * (BGM_VF_N - 8) and lw_ == (0,) * nw_ and not any(demo[m7len + jm_:m7len + jm_ + JP_MUS_N] + demo[m7len + js_:m7len + js_ + 4]), 'JP words without the JP disc'
+        pr_ = 5 * len(JP_LOGO_FILES)
+        out.update(_check_jp_sound(disc, jp, saturn_music, lw_[pr_:pr_ + 5], demo[m7len + jm_:m7len + jm_ + JP_MUS_N],
+                                   struct.unpack_from('<I', demo, m7len + js_)[0], jp_sat, out['jp_vf']))
+        pe_ = pr_ + 5 + 5 * (PSX_MOVIE_N + 1)
+        out.update(_check_jp_movies(disc, jp, lw_[pr_ + 5:pe_], out['form2']))
+        assert tuple(lw_[pe_ + 5 * JP_END_ROWS:]) == tuple(jp_name_rows(disc, jp)), 'JP pause name rows'
+        out.update(_check_jp_ending(disc, jp, lw_[pe_:pe_ + 5 * JP_END_ROWS], demo[m7len + jc_:m7len + jc_ + 4 * JP_CRED_W], Psx.OVL_BASE + m7len + jc_))
+    else: assert out['jp_vf'] == [(0, 0, 0)] * (BGM_VF_N - 8) and lw_ == (0,) * nw_ and not out['form2'] and not any(demo[m7len + jm_:m7len + jm_ + JP_MUS_N] + demo[m7len + js_:m7len + js_ + 4] + demo[m7len + jc_:m7len + jc_ + 4 * JP_CRED_W]), 'JP words without the JP disc'
+    out.update(_check_jp_names(disc, jp))
     tv_ = ti['tv_off']; assert list(struct.unpack_from('<4I', demo, m7len + tv_)) == title_voice_words(od, jp), 'title voice words'
     assert disc.exe_words(M8K_TITLE_VOICE, 5) == [3 << 26 | (ti['title_voice'] >> 2) & 0x3FFFFFF, m_r(3, 0, 4, 0, 0x21), 0, 0, 0], 'title voice call'
-    for o_, n_ in ((lo_, 4 * nw_), (jm_, JP_MUS_N), (js_, 4), (tv_, 16)): tail = tail[:o_] + demo[m7len + o_:m7len + o_ + n_] + tail[o_ + n_:]
+    for o_, n_ in ((lo_, 4 * nw_), (jm_, JP_MUS_N), (js_, 4), (jc_, 4 * JP_CRED_W), (tv_, 16)): tail = tail[:o_] + demo[m7len + o_:m7len + o_ + n_] + tail[o_ + n_:]
     assert demo[m7len:m7len + len(tail)] == tail, 'DEMO.BIN: M8t4 ticker code'
     sat_pl, nxt = {}, tg[0] + sectors(tg[1])               # item 11: the Saturn banks as build_image places them
     for m in sorted(saturn_music): sat_pl[m] = (nxt, len(saturn_music[m])); nxt += sectors(len(saturn_music[m]))
@@ -3496,7 +3557,9 @@ def _check_build_patches(demo_tail, disc, od, out, saturn_music, tg, vf, jp=None
     want_bonus[lo_:lo_ + 12 * len(lfiles)] = bonus[lo_:lo_ + 12 * len(lfiles)]
     mo = i7['music_vf_off']                       # M7e: the overlay's copy of the music 0x46-0x49 entries = the stage overlays'
     assert [struct.unpack_from('<3I', bonus, mo + 12 * k) for k in range(4)] == [next(iter(vf[m])) for m in range(0x46, 0x4A)], 'bonus music entries'
-    want_bonus[mo:mo + 48] = bonus[mo:mo + 48]
+    jvf = dict(zip(JP_CW_ORDER, out.pop('jp_vf')))       # with JAPANESE: the stage overlays' JP entries (zero without the JP disc)
+    assert [struct.unpack_from('<3I', bonus, mo + 48 + 12 * k) for k in range(4)] == [jvf[k] for k in JP_CW_BONUS], 'bonus JP music entries'
+    want_bonus[mo:mo + 96] = bonus[mo:mo + 96]
     so_, ne = i7['st_off'], i7['st_entries']; satm = {}   # the sound test's table = the placed banks / the user's PSX entries
     for k, (i, m, v) in enumerate(m8s_names(pairs)['entries']):
         a, l, z = struct.unpack_from('<3I', bonus, so_ + 12 * k)
@@ -3536,6 +3599,40 @@ def _check_build_patches(demo_tail, disc, od, out, saturn_music, tg, vf, jp=None
     ow, nw = od.exe_words(M8H_PSX_DIGIT, 1)[0], disc.exe_words(M8H_PSX_DIGIT, 1)[0]
     assert nw == (ow & 0xFFFF0000) | m8h_digit_x(), 'HUD lives digit'
     out['m8_hud'] = (m8h_head_x(), m8h_digit_x())
+
+def _check_jp_names(disc, jp):
+    """check_build: every stage PAC = its US PAC with step 5's text records (with the JP disc) or the US PAC (without)."""
+    n = 0
+    for st in m8p_stages():
+        ext, sz, _ = pac_locate(disc, f'STDATA/{st}.PAC'); pac = disc.read(ext, sz); us = jpn_unpac(pac)
+        assert pac == (jpn_pac(us, st) if jp else us), 'step 5 text ' + st
+        n += pac != us
+    return dict(jpn_pacs=n)
+
+def _check_jp_movies(disc, jp, rows, form2):
+    """check_build, step 3: the JP movies (raw sectors byte for byte from the JP disc after the header, every Form-2
+    sector of the build one of theirs) and their switch rows."""
+    lbas = [rows[5 * k + 3] for k in range(PSX_MOVIE_N)]
+    assert tuple(rows) == tuple(jp_movie_rows(disc, jp, lbas)), 'JP movie rows'
+    secs = set()
+    for (e, ext, n), l_ in zip(jp_movie_list(jp), lbas):
+        raw = jp_movie_raw(jp, ext, n); secs.update(range(l_, l_ + n))
+        for k in range(n):
+            o = (l_ + k) * 2352
+            assert disc.d[o + 12:o + 16] == m2_header(l_ + k) and disc.d[o + 16:o + 2352] == raw[k * 2352 + 16:(k + 1) * 2352], f'JP movie {e} sector {k}'
+    assert set(form2) <= secs and len(secs) == sum(n for _, _, n in jp_movie_list(jp)), 'Form-2 sectors outside the JP movies'
+    return dict(jp_movies=list(zip(lbas, [n for _, _, n in jp_movie_list(jp)])), jp_movie_form2=len(form2))
+
+def _check_jp_ending(disc, jp, rows, cred, cred_at):
+    """check_build, step 4: the JP ENDING.PAC copy (= a fresh build from the image's own ENDING.PAC), the credits'
+    page state copy in DEMO.BIN and the three switch rows."""
+    rl, ro, ext, sz = disc.iso_record('STDATA/ENDING.PAC')
+    pac = jp_ending_pac(disc.read(ext, sz), jp)
+    assert tuple(rows) == tuple(jp_end_rows(disc, jp, rows[3], len(pac), cred_at)), 'JP ending rows'
+    assert disc.read(rows[3], len(pac)) == pac, 'JP ENDING.PAC'
+    assert cred == struct.pack(f'<{JP_CRED_W}I', *jp_cred_words(disc, jp, cred_at)), 'JP credits page state'
+    bad = check_r3000(cred, cred_at); assert not bad, bad
+    return dict(jp_ending=(rows[3], len(pac)), jp_end_song=tuple(rows[8:10]), jp_cred=cred_at)
 
 def _check_jp_sound(disc, jp, saturn_music, row, tab, spu, jp_sat, jvf):
     """check_build, step 2: the JP sound set as patch_jp_sound places it (PCOMMON's switch row, the JP tables and
@@ -7665,7 +7762,8 @@ def jp_labo_pac(jp):
     # attract demos draw it from there, jp_logo_chunks)
     assert jc[0x101] == {t: b for t, o, b in unpac_bytes(RawTrack(jp).file('STDATA/COMNCHAR.PAC'))}[0x101], 'LABO / COMNCHAR chunk 0x101'
     lg = jp_logo_chunks(jp)[0]
-    new = {5: c5, 6: bytes(c6), P: bytes(c102), 9: bytes(c9), 0x101: lg[0x101], 0x14: lg[0x14]}
+    new = {5: c5, 6: bytes(c6), P: bytes(c102), 9: bytes(c9), 0x101: lg[0x101], 0x14: lg[0x14], 0x12: jpn_text(us[0x12], 'LABO'),
+           0x103: jpn_sign(us[0x103])}
     ents = [(t, new.get(t, b)) for t, b in pac_entries(os.path.join(PSX_FILES, 'STDATA', 'LABO.PAC'))]
     return pac_build(ents), dict(us_add=adds[0], jp_add=adds[1], tiles=len(tiles), pals=chg, set_bytes=len(blk))
 
@@ -7678,7 +7776,46 @@ JP_LOGO_FILES = ('LABO', 'COMNCHAR', 'GETDEMO')   # carry the common set's frame
 # stage sounds where their PSX bank differs), each back to back as item 11's tables need, then the JP PCOMMON. The boot
 # screen copies the JP set's tables over item 11's (boot_jmus), switches PCOMMON's entry (the last boot_labo row),
 # moves the music bank up (boot_jspu: PCOMMON's JP body is larger) and reloads PCOMMON, as the sound init loads it.
-JP_SWITCH_N = len(JP_LOGO_FILES) + 1            # boot_labo rows: the JP-logo files, then PCOMMON.PAC
+# ---- README items 14-16, step 3: the movies. With JAPANESE the opening film is the JP disc's own (a different film,
+# ROCK8_0) and the four story movies (ROCK8_1-4) are the JP copies (method D: the same video, the JP voices), each
+# placed whole from the user's JP disc as raw sectors (the video's Form-1 and the audio's Form-2 sectors byte for byte,
+# only the header address new). Five more boot_labo rows switch their file-table entries; a last row switches the
+# movie table's first two rows (the opening's stop frame is the JP film's).
+PSX_MOVIE_FIRST, PSX_MOVIE_N = 3, 5             # file-table entries of ROCK8_0-4 (= the movie table's rows)
+JP_MOVIE_TABLE = 0x80137904                     # JP EXE: the movie table (ROCKBC.STR's row after ROCK8_3's)
+# ---- README items 14-16, step 4: the ending. With JAPANESE the ending song is the JP disc's: its two CD-audio tracks
+# BNW.DA and STAFROLL.DA (the JP code plays them as one piece: from file #139 to the end of #140) follow END1.DA as
+# tracks 3 and 4 (the release copies them from the user's JP disc); a boot_labo row points END1.DA's entry 138 at
+# track 3 with a size reaching the end of track 4 (the US code's end position = LBA + size / 2352 - 75). The credits
+# follow the JP disc: ENDING.PAC's voice-cast pages (a JP copy of the file, switched by its file-table entry) and the
+# page timing of the credits' page state (the JP disc's page constants in a copy of the US state function inside
+# DEMO.BIN, the credits' overlay; a row switches the state table's entry).
+JP_FILETAB = 0x80136F84                         # JP EXE: the file table (ROCKBC.STR inserted as #8)
+JP_BNW_FILE = 139                               # JP file table: BNW.DA (CD track 2); #140 = STAFROLL.DA (track 3)
+PSX_CRED_STATES, JP_CRED_STATES = 0x8015090C, 0x8014FD7C   # the credits' state tables (dispatcher US 0x80121CD4)
+PSX_CRED_PAGES = 3                              # the state of the page sequence (US 0x801221B8, then state 4)
+PSX_CRED_FN, PSX_CRED_END = 0x801221B8, 0x8012236C   # its code (checked against the table at build time)
+JP_CRED_FW = (PSX_CRED_END - PSX_CRED_FN) // 4
+PSX_CDRAW_FN, PSX_CDRAW_END = 0x801DB88C, 0x801DBA60   # DEMO.BIN: the page drawer the page state calls (its page and
+                                                # line-position tables differ on the JP disc: one more page, the
+                                                # theme-song page, and four names on each voice-cast page)
+JP_CDRAW_W = (PSX_CDRAW_END - PSX_CDRAW_FN) // 4
+JP_CTAB_W = 45                                  # the JP drawer's tables (pages, then each frame's line position)
+JP_CRED_W = JP_CRED_FW + JP_CDRAW_W + JP_CTAB_W  # jp_cred: the page state, the drawer, its tables
+JP_CTAB_FP = 'd38c730eb72e'
+JP_CDRAW_FP = 'c4231dedccc1'                    # the JP drawer's constants (position, word)
+JP_CRED_FP = 'bfcea1c6aceb'                     # the JP disc's page constants (position, word) in that function
+JP_CAST_FRAMES = range(0x3E, 0x47)              # ENDING.PAC chunk 5 (sets 0xA3-0xA6): the voice cast's pages
+JP_CAST_FP = '5c1ffe9173d4'
+JP_END_ROWS = 3                                 # boot_labo rows: ENDING.PAC, END1.DA's entry, the page state
+# Step 5: the pause menu's weapon names. Every stage PAC's name sprites (sets 0x0D-0x11) hold ROCK BUSTER and ROCK BALL
+# (the frames the JP disc shows) as well as the US disc's MEGA BUSTER / MEGA BALL; four animation steps of the EXE pick
+# the US ones (normal and highlighted). With JAPANESE the boot screen's rows point them at the ROCK frames, the JP EXE's.
+JPN_PAUSE_STEPS = (0x80141D68, 0x80141D70, 0x80141D7C, 0x80141D84)   # US EXE: the MEGA BUSTER / MEGA BALL steps
+JPN_PAUSE_JP = (0x80141940, 0x80141948, 0x801419A4, 0x801419AC)       # JP EXE: the same steps (ROCK BUSTER / ROCK BALL)
+JPN_PAUSE_SET = 0x10                                                   # the name sprites' set (0x0D-0x11 share the frames)
+JP_NAME_ROWS = len(JPN_PAUSE_STEPS)
+JP_SWITCH_N = len(JP_LOGO_FILES) + 1 + PSX_MOVIE_N + 1 + JP_END_ROWS + JP_NAME_ROWS   # boot_labo rows: the JP-logo files, PCOMMON.PAC, the movies, the movie table, the ending, the pause names
 JP_MUS_N = MUS_SATSEC + MUS_N - MUS_PSXBASE     # bytes of item 11's tables a JP set replaces: first LBAs, sectors
 assert JP_MUS_N % 4 == 0
 PSX_STREAM, PSX_VAB_CLOSE, PSX_STREAM_DEST = 0x800FB9C0, 0x800C699C, 0x8016D294   # stream a PAC; SsVabClose; its dest table
@@ -7845,6 +7982,7 @@ def jp_cw_banks(jp, jp_sat):
             out['p' + b] = build_music_bank(w + '2.PAC', jp_lines=jl[w + '2.PAC'], jp_native=True)[0]   # own rate (not x2)
     return out
 JP_CW_ORDER = ('p46', 's46', 'p48', 's48', 'p47', 'p49')   # the overlays' entries after the US pairs (bgm_sel)
+JP_CW_BONUS = ('p46', 'p47', 'p48', 'p49')                # Bonus Mode's entries for music 0x46-0x49 with JAPANESE (bonus_main)
 
 def jp_music_spu(jp):
     """(SPU address, room) of the music bank after the JP common bank (patch_music_spu_low's rule)."""
@@ -7894,6 +8032,355 @@ def patch_jp_sound(disc, lba, jp, sat_jp, m8k, us_banks, cw):
     disc.write(d0, m8k['jmus_at'], bytes(tab)); disc.write(d0, m8k['jspu_at'], struct.pack('<I', spu))
     out.update(jp_pcommon=(pcl, len(pc)), jp_sat_lba=satl, jp_snd_sectors=l_ - lba, jp_mus=bytes(tab))
     return out
+
+def jp_movie_list(jp):
+    """[(file-table entry, JP extent, sectors)] of the JP disc's ROCK8_0-4 (`jp` = its Track 1)."""
+    d = RawTrack(jp); out = []
+    for n in range(PSX_MOVIE_N):
+        rl, ro, ext, size = d.iso_record(f'MOVIE/ROCK8_{n}.STR'); assert size % 2048 == 0
+        out.append((PSX_MOVIE_FIRST + n, ext, size // 2048))
+    return out
+
+def jp_movie_sectors(jp):
+    """Sectors the JP movies take on the disc."""
+    return sum(n for _, _, n in jp_movie_list(jp))
+
+def jp_movie_raw(jp, ext, n):
+    """n raw 2352-byte sectors of the JP Track 1 from `ext`."""
+    with open(jp, 'rb') as f: f.seek(ext * 2352); b = f.read(n * 2352)
+    assert len(b) == n * 2352; return b
+
+def place_raw(disc, lba, raw):
+    """Copy raw sectors (Form 1 or Form 2) into the empty free sectors at `lba`: bytes 16-2351 (subheader, data,
+    EDC / ECC) as they are, the header keeps the new address (Mode 2 EDC / ECC do not cover it). Not marked touched
+    (finish() would recompute them as Form 1). Returns the sector count."""
+    n = len(raw) // 2352; assert len(raw) == n * 2352 and disc.free[0] <= lba and lba + n <= disc.free[1]
+    assert not any(lba <= t < lba + n for t in disc.touched) and disc.read(lba, n * 2048) == bytes(n * 2048), 'free area not empty'
+    for k in range(n):
+        o = (lba + k) * 2352
+        assert disc.d[o + 12:o + 16] == m2_header(lba + k)
+        disc.d[o + 16:o + 2352] = raw[k * 2352 + 16:(k + 1) * 2352]
+    return n
+
+def jp_movie_rows(disc, jp, lbas):
+    """The boot_labo rows after PCOMMON's: each movie's file-table entry (US, JP at `lbas`), then the movie table's
+    first two rows (US, and with the JP film's stop frame for the opening; the other rows are the same on both discs).
+    The file table's sizes count 2336-byte units (the Form-2 payload), as the US entries show."""
+    exe = RawTrack(jp).file('SLPS_006.30'); t0 = struct.unpack_from('<I', exe, 0x18)[0]
+    jt = struct.unpack_from(f'<{PSX_MOVIE_N + 1}I', exe, 0x800 + JP_MOVIE_TABLE - t0)
+    ut = disc.exe_words(PSX_MOVIE_TABLE, PSX_MOVIE_N)
+    assert jt[1:4] == tuple(ut[1:4]) and jt[5] == ut[4] and jt[0] & 0xFFFF == ut[0] & 0xFFFF, 'JP movie table'
+    words = []
+    for (e, ext, n), l_ in zip(jp_movie_list(jp), lbas):
+        ent = PSX_FILETAB + 12 * e; us = disc.exe_words(ent, 2)
+        unit = us[1] // (disc.iso_record(f'MOVIE/ROCK8_{e - PSX_MOVIE_FIRST}.STR')[3] // 2048)
+        assert us[1] == unit * (disc.iso_record(f'MOVIE/ROCK8_{e - PSX_MOVIE_FIRST}.STR')[3] // 2048), 'movie entry size'
+        words += [ent, us[0], us[1], l_, unit * n]
+    words += [PSX_MOVIE_TABLE, ut[0], ut[1], jt[0], ut[1]]
+    return words
+
+def patch_jp_movies(disc, lba, jp, m8k):
+    """Place the JP disc's ROCK8_0-4 at `lba` (raw sectors, place_raw) and write their switch rows into DEMO.BIN
+    (after PCOMMON's row, m8k = patch_m8_ticker's info)."""
+    l_, lbas = lba, []
+    for e, ext, n in jp_movie_list(jp):
+        lbas.append(l_); l_ += place_raw(disc, l_, jp_movie_raw(jp, ext, n))
+    words = jp_movie_rows(disc, jp, lbas)
+    disc.write(disc.file_entry(PSX_DEMO_FILE)[0], m8k['jsw_row'] + 20, struct.pack(f'<{len(words)}I', *words))
+    return dict(jp_movies=list(zip(lbas, [n for _, _, n in jp_movie_list(jp)])), jp_movie_sectors=l_ - lba)
+
+def _jp_exe_words(jp):
+    """A reader of the JP disc's EXE: (address, n) -> n words."""
+    exe = RawTrack(jp).file('SLPS_006.30'); t0 = struct.unpack_from('<I', exe, 0x18)[0]
+    return lambda a, n: list(struct.unpack_from(f'<{n}I', exe, 0x800 + a - t0))
+
+def jp_cred_words(disc, jp, at):
+    """Step 4: the credits' page state with the JP disc's page timing, for RAM address `at` (inside DEMO.BIN): the US
+    function's words with the JP function's page constants (its `ori rt, zero, n` / `sltiu` words that differ, the
+    first page's time, the portrait pages, the last pages); every other differing word is an address of the JP
+    build (kept US). Jumps inside the function are moved to the copy. Returns the words."""
+    jw = _jp_exe_words(jp)
+    ut = disc.exe_words(PSX_CRED_STATES, PSX_CRED_PAGES + 2); jt = jw(JP_CRED_STATES, PSX_CRED_PAGES + 2)
+    a, b = ut[PSX_CRED_PAGES:PSX_CRED_PAGES + 2]; ja, jb = jt[PSX_CRED_PAGES:PSX_CRED_PAGES + 2]
+    assert (a, b) == (PSX_CRED_FN, PSX_CRED_END) and jb - ja == b - a, 'credits page state'
+    u, j = disc.exe_words(a, JP_CRED_FW), jw(ja, JP_CRED_FW)
+    out, took = [], []
+    for k, (x, y) in enumerate(zip(u, j)):
+        if x != y:
+            assert x >> 26 == y >> 26 and (x >> 26 in (2, 3) or x >> 16 == y >> 16), f'credits page state word {k}'
+            if x >> 26 == 0x0B or x >> 26 == 0x0D and x >> 21 & 31 == 0: x = y; took.append((k, y))   # sltiu / ori rt, zero
+        if x >> 26 == 2 and a <= (x & 0x3FFFFFF) << 2 | 0x80000000 < b:
+            x = 2 << 26 | (at + ((x & 0x3FFFFFF) << 2 | 0x80000000) - a) >> 2 & 0x3FFFFFF
+        out.append(x)
+    assert fp(tuple(took)) == JP_CRED_FP, 'JP credits page constants'
+    tgt = lambda w: (w & 0x3FFFFFF) << 2 | 0x80000000
+    jal = [k for k, x in enumerate(u) if x >> 26 == 3 and tgt(x) == PSX_CDRAW_FN]
+    assert len(jal) == 2 and all(j[k] >> 26 == 3 for k in jal), 'credits page drawer calls'
+    jfn = tgt(j[jal[0]]); dw = at + 4 * JP_CRED_FW
+    for k in jal: out[k] = 3 << 26 | dw >> 2 & 0x3FFFFFF
+    return out + jp_cdraw_words(disc, jp, jfn, dw, dw + 4 * JP_CDRAW_W)
+
+def jp_cdraw_words(disc, jp, jfn, at, tab_at):
+    """Step 4: the credits' page drawer (DEMO.BIN, US PSX_CDRAW_FN; the JP disc's at `jfn`) for RAM address `at`,
+    reading the JP disc's page and line-position tables, copied to `tab_at`; then those tables' words. The page state
+    asks only for its text modes (3, 4), so the copy jumps straight to their code; its other modes are not reached.
+    The JP drawer is the US one with the JP table addresses (checked), so the JP pages draw as on the JP disc."""
+    ud = disc.read(disc.file_entry(PSX_DEMO_FILE)[0], 4 * JP_CDRAW_W, PSX_CDRAW_FN - Psx.OVL_BASE)
+    jd = RawTrack(jp).file('OVL/DEMO.BIN')
+    u = list(struct.unpack('<%dI' % JP_CDRAW_W, ud)); j = list(struct.unpack_from('<%dI' % JP_CDRAW_W, jd, jfn - Psx.OVL_BASE))
+    sx = lambda w: (w & 0xFFFF) - ((w & 0x8000) << 1)
+    lb = [k for k, x in enumerate(u) if x >> 26 == 0x24 and x >> 21 & 31 == 1]
+    assert len(lb) == 3 and all(j[k] >> 16 == u[k] >> 16 for k in lb) and sx(u[lb[0]]) == sx(u[lb[1]]), 'credits drawer tables'
+    for k, (x, y) in enumerate(zip(u, j)):
+        assert x == y or x >> 16 == y >> 16 or x >> 26 in (2, 3) and y >> 26 == x >> 26, f'credits drawer word {k}'
+    jp_pages = 0x801E0000 + sx(j[lb[0]]); jp_y0 = 0x801E0000 + sx(j[lb[2]]) - 0x7C   # line y of frame f = jp_y0 + f
+    last = max(jd[jp_pages - Psx.OVL_BASE:jp_pages - Psx.OVL_BASE + 2 * 24])   # the last frame a page shows
+    tab = jd[jp_pages - Psx.OVL_BASE:jp_y0 + last + 1 - Psx.OVL_BASE]
+    assert len(tab) == jp_y0 + last + 1 - jp_pages <= 4 * JP_CTAB_W and fp(tab) == JP_CTAB_FP, 'JP credits tables'
+    tab = tab + bytes(4 * JP_CTAB_W - len(tab))
+    jr = [k for k, x in enumerate(u) if x == m_r(2, 0, 0, 0, 8)]
+    assert len(jr) == 1 and u[jr[0] - 5] == m_r(0, 3, 2, 2, 0), 'credits drawer dispatch'
+    jt = 0x801E0000 + sx(u[jr[0] - 2]); case = disc.read(disc.file_entry(PSX_DEMO_FILE)[0], 20, jt - Psx.OVL_BASE)
+    c3, c4 = struct.unpack_from('<2I', case, 12)
+    assert c3 == c4 and PSX_CDRAW_FN < c3 < PSX_CDRAW_END, 'credits drawer modes 3 / 4'
+    out, took = [], []
+    for k, (x, y) in enumerate(zip(u, j)):
+        if x != y and x >> 26 == 0x0D and x >> 21 & 31 == 0: x = y; took.append((k, y))   # ori rt, zero, n: the JP
+                                                # constants (the team-staff title's frame: ROCKMAN, not MEGAMAN)
+        if x >> 26 == 2 and PSX_CDRAW_FN <= (x & 0x3FFFFFF) << 2 | 0x80000000 < PSX_CDRAW_END:
+            x = 2 << 26 | (at + ((x & 0x3FFFFFF) << 2 | 0x80000000) - PSX_CDRAW_FN) >> 2 & 0x3FFFFFF
+        if k in lb:
+            o = (tab_at if k != lb[2] else tab_at + jp_y0 - jp_pages + 0x7C) - 0x801E0000
+            assert -0x8000 <= o < 0x8000; x = x & 0xFFFF0000 | o & 0xFFFF
+        out.append(x)
+    assert fp(tuple(took)) == JP_CDRAW_FP, 'JP credits drawer constants'
+    out[jr[0] - 5] = 2 << 26 | (at + c3 - PSX_CDRAW_FN) >> 2 & 0x3FFFFFF; out[jr[0] - 4] = 0
+    return out + list(struct.unpack('<%dI' % JP_CTAB_W, tab))
+
+def jp_ending_pac(pac, jp):
+    """Step 4: the JP copy of ENDING.PAC: the build's file (`pac`, with the credits hint) with the JP disc's voice-cast
+    pages (JP_CAST_FRAMES of chunk 5; their pieces appended, the frame entries repointed). Every other chunk is the
+    same on both discs."""
+    ent = [(t, b) for t, o, b in unpac_bytes(pac)]; d = dict(ent)
+    jd = {t: b for t, o, b in unpac_bytes(RawTrack(jp).file('STDATA/ENDING.PAC'))}
+    od = {t: b for t, o, b in unpac_bytes(_file(os.path.join(PSX_FILES, 'STDATA', 'ENDING.PAC')))}
+    assert set(jd) == set(od) and all(jd[t] == od[t] for t in od if t != 5), 'JP ENDING.PAC'
+    fo = struct.unpack_from('<I', d[6], 4 * M8C_SET)[0]
+    def raw(c, f):
+        cnt, po = struct.unpack_from('<HH', c, fo + 4 * f); return bytes(c[fo + po:fo + po + 4 * cnt])
+    jf = [raw(jd[5], f) for f in JP_CAST_FRAMES]
+    assert fp(tuple(jf)) == JP_CAST_FP, 'JP voice-cast pages'
+    c5 = bytearray(d[5])
+    while len(c5) % 4: c5.append(0)
+    for f, r in zip(JP_CAST_FRAMES, jf):
+        if r == raw(c5, f): continue
+        at = len(c5); c5 += r; assert at - fo < 0x10000
+        struct.pack_into('<HH', c5, fo + 4 * f, len(r) // 4, at - fo)
+    return pac_build([(t, bytes(c5) if t == 5 else b) for t, b in ent])
+
+def jp_end_tracks(jp):
+    """Step 4: the JP disc's ending files from its file table: [(LBA, size)] of BNW.DA and STAFROLL.DA (sizes in
+    2352-byte units, not always whole sectors; each file's sectors = its ISO record's), and their sector counts. The
+    pregap between the tracks is 150 sectors, as on every Redump track."""
+    jw = _jp_exe_words(jp); d = RawTrack(jp)
+    out, secs = [], []
+    for k, name in enumerate(('BNW.DA', 'STAFROLL.DA')):
+        lba, size, _ = jw(JP_FILETAB + 12 * (JP_BNW_FILE + k), 3)
+        rl, ro, ext, isz = d.iso_record(name)
+        assert ext == lba and isz % 2048 == 0 and -(-size // 2352) == isz // 2048, name
+        out.append((lba, size)); secs.append(isz // 2048)
+    assert out[1][0] == out[0][0] + secs[0] + 150, 'JP ending tracks'
+    return out, secs
+
+def jp_end_rows(disc, jp, pac_at, pac_len, cred_at):
+    """Step 4's boot_labo rows: ENDING.PAC's entry (US, the JP copy at pac_at), END1.DA's entry (US, the JP song:
+    track 3 after track 2 and its pregap, its size reaching the JP end position in track 4), the credits state
+    table's page entry (US, the copy at cred_at; the next entry unchanged)."""
+    rl, ro, ext, sz = disc.iso_record('STDATA/ENDING.PAC')
+    li = [i for i in range(PSX_FILE_COUNT) if disc.file_entry(i)[:2] == (ext, sz)]; assert len(li) == 1, 'ENDING.PAC entry'
+    e1 = disc.file_entry(PSX_END1_FILE); i1 = disc.iso_record('END1.DA')
+    assert i1[2] == e1[0] and i1[3] % 2048 == 0
+    ((bl, bs), (sl, ss)), _ = jp_end_tracks(jp)
+    ut = disc.exe_words(PSX_CRED_STATES, PSX_CRED_PAGES + 2)
+    return [PSX_FILETAB + 12 * li[0], ext, sz, pac_at, pac_len,
+            PSX_FILETAB + 12 * PSX_END1_FILE, e1[0], e1[1], e1[0] + i1[3] // 2048 + 150, (sl - bl) * 2352 + ss,
+            PSX_CRED_STATES + 4 * PSX_CRED_PAGES, ut[PSX_CRED_PAGES], ut[PSX_CRED_PAGES + 1], cred_at, ut[PSX_CRED_PAGES + 1]]
+
+def patch_jp_ending(disc, lba, jp, m8k):
+    """Step 4: the JP copy of ENDING.PAC at `lba`, the credits' page state copy in DEMO.BIN and the three switch rows
+    (after the movie rows)."""
+    rl, ro, ext, sz = disc.iso_record('STDATA/ENDING.PAC')
+    pac = jp_ending_pac(disc.read(ext, sz), jp)
+    n = place_file(disc, lba, pac)
+    d0 = disc.file_entry(PSX_DEMO_FILE)[0]
+    disc.write(d0, m8k['jcred_at'], struct.pack(f'<{JP_CRED_W}I', *jp_cred_words(disc, jp, m8k['jp_cred'])))
+    words = jp_end_rows(disc, jp, lba, len(pac), m8k['jp_cred'])
+    disc.write(d0, m8k['jsw_row'] + 20 * (2 + PSX_MOVIE_N), struct.pack(f'<{len(words)}I', *words))
+    return dict(jp_ending=(lba, len(pac)), jp_end_sectors=n, jp_end_song=tuple(words[8:10]))
+
+# ---- README items 14-16, step 5: the Japanese names in the dialogue. With JAPANESE the text of the user's US disc
+# says the characters' Japanese names (JPN_NAMES; Treble's is Gospel). Where the JP line says ロック, not ロックマン,
+# the US line's "Megaman" becomes "Rock" (JPN_ROCK: Roll's welcome and her power-up line in the lab, Dr. Light's
+# "Be careful" in the intro stage); every other "Megaman" becomes "Rockman", Wood Man's and Cut Man's Saturn lines
+# included. The lab's text is in the JP title file (jp_labo_pac, loaded only with JAPANESE): there the names are
+# simply swapped. A stage PAC is loaded in both versions, so its text chunk (0x12) keeps the US text byte for byte
+# and carries the change for the run-time routine jpn_apply (item 13's code, after the stage loader): one more table
+# entry (every offset + 2) pointing at the records at the end; a swap of the same length (Mega -> Rock, Light -> Right,
+# Treble -> Gospel) is a record that writes the new letters in place, an entry whose length changes is appended whole
+# and a record repoints its table entry. Everything fits in each chunk's sector padding (same PAC layout and LBA);
+# the chunk grows by at most ~1 KB in RAM after the text (nothing else lives there). jpn_unpac gives back the US PAC.
+JPN_NAMES = (('Megaman', 'Rockman'), ('Mega Buster', 'Rock Buster'), ('Mega Ball', 'Rock Ball'), ('Dr.Light', 'Dr.Right'),
+             ('Protoman', 'Blues'), ('Bass', 'Forte'), ('Treble', 'Gospel'))
+JPN_ROCK = {('LABO', 0): (0,), ('LABO', 6): (0,), ('STAGE00', 17): (1,)}     # (file, entry): the "Megaman"s that become "Rock"
+JPN_ROCK_FP = {('LABO', 0): 'df2a9aabc1bf', ('LABO', 6): '48ea5153e0e3', ('STAGE00', 17): '68a6a71deef7'}
+JPN_MAGIC = 0x4E4A
+
+def _jpn_txt(s):
+    """A string in the US text encoding (space = 0x7E, period = 0x7F)."""
+    return s.replace(' ', '~').replace('.', '\x7f').encode('latin-1')
+
+def _text_entries(c):
+    """(n, offsets, entries) of a text chunk (u16 offset table, the entries back to back)."""
+    n = struct.unpack_from('<H', c)[0] // 2; o = list(struct.unpack_from(f'<{n}H', c))
+    assert o[0] == 2 * n and o == sorted(o) and o[-1] <= len(c), 'text chunk'
+    return n, o, [c[a:b] for a, b in zip(o, o[1:] + [len(c)])]
+
+def jpn_entry(e, key):
+    """A text entry with the Japanese names; key = (file, entry number)."""
+    rock = JPN_ROCK.get(key, ()); k = [0]
+    if rock: assert fp(e) == JPN_ROCK_FP[key], key
+    def mega(m):
+        k[0] += 1; return b'Rock' if k[0] - 1 in rock else _jpn_txt('Rockman')
+    for a, b in JPN_NAMES:
+        e = re.sub(rb'(?<![A-Za-z])' + re.escape(_jpn_txt(a)) + rb'(?![a-rt-z])', mega if a == 'Megaman' else _jpn_txt(b), e)
+    assert not rock or k[0] > max(rock), key
+    return e
+
+def jpn_text(c, name):
+    """A text chunk with every entry's names swapped (the JP title file's)."""
+    n, o, E = _text_entries(c); E2 = [jpn_entry(e, (name, i)) for i, e in enumerate(E)]
+    offs = [2 * n + sum(map(len, E2[:i])) for i in range(n)]
+    return struct.pack(f'<{n}H', *offs) + b''.join(E2)
+
+def jpn_chunk(c, name):
+    """A stage text chunk carrying the Japanese names for jpn_apply (see above); the US text unchanged."""
+    n, o, E = _text_entries(c); end = len(c) + 2; app = b''; rec = []
+    assert jpn_unchunk(c) == c, name
+    for i, e in enumerate(E):
+        e2 = jpn_entry(e, (name, i))
+        if e2 == e: continue
+        if len(e2) != len(e):
+            rec.append((2 * i, struct.pack('<H', end + len(app)))); app += e2; continue
+        j = 0
+        while j < len(e):
+            if e[j] == e2[j]: j += 1; continue
+            k = j
+            while k < len(e) and e[k] != e2[k]: k += 1
+            rec.append((o[i] + 2 + j, e2[j:k])); j = k
+    if not rec: return c
+    t = end + len(app); t += t & 1
+    tr = struct.pack('<2H', JPN_MAGIC, len(c)) + b''.join(struct.pack('<2H', a, len(b)) + b + bytes(len(b) & 1) for a, b in rec) + bytes(4)
+    out = struct.pack(f'<{n + 1}H', *[x + 2 for x in o], t) + c[2 * n:] + app + bytes(t - end - len(app)) + tr
+    assert len(out) < 0x10000 and jpn_unchunk(out) == c, name
+    return out
+
+def jpn_unchunk(c):
+    """The US text of a jpn_chunk; any other text chunk unchanged."""
+    m = struct.unpack_from('<H', c)[0] // 2; t = struct.unpack_from('<H', c, 2 * m - 2)[0]
+    if t + 4 > len(c) or struct.unpack_from('<H', c, t)[0] != JPN_MAGIC: return c
+    size = struct.unpack_from('<H', c, t + 2)[0]; n = m - 1
+    return struct.pack(f'<{n}H', *[x - 2 for x in struct.unpack_from(f'<{n}H', c)]) + c[2 * m:2 * m + size - 2 * n]
+
+def _pac_text(pac):
+    """(header offset of the text chunk's size word, the chunk's offset, size, padded size) in a PSX PAC."""
+    n = struct.unpack_from('<I', pac)[0]; off = 0x800
+    for i in range(n):
+        t, sz = struct.unpack_from('<2I', pac, 8 + 8 * i)
+        if t == 0x12: return 12 + 8 * i, off, sz, (sz + 0x7FF) & ~0x7FF
+        off += (sz + 0x7FF) & ~0x7FF
+    raise KeyError('no text chunk')
+
+def jpn_pac(pac, name):
+    """A stage PAC whose text chunk carries the Japanese names (same size and layout)."""
+    h, off, sz, pad = _pac_text(pac); c = jpn_chunk(pac[off:off + sz], name)
+    assert len(c) <= pad and not any(pac[off + sz:off + pad]), name
+    out = bytearray(pac); out[off:off + pad] = c + bytes(pad - len(c)); struct.pack_into('<I', out, h, len(c))
+    return bytes(out)
+
+def jpn_unpac(pac):
+    """The US PAC of a jpn_pac; any other PAC unchanged."""
+    h, off, sz, pad = _pac_text(pac); c = jpn_unchunk(pac[off:off + sz])
+    if len(c) == sz: return pac
+    out = bytearray(pac); out[off:off + pad] = c + bytes(pad - len(c)); struct.pack_into('<I', out, h, len(c))
+    return bytes(out)
+
+def patch_jp_names(disc, jp, m8k):
+    """Step 5: every stage PAC's text chunk with the Japanese names' records (in place) and the pause names' switch
+    rows (after the ending's). Returns info."""
+    words = jp_name_rows(disc, jp)
+    disc.write(disc.file_entry(PSX_DEMO_FILE)[0], m8k['jsw_row'] + 20 * (2 + PSX_MOVIE_N + JP_END_ROWS), struct.pack(f'<{len(words)}I', *words))
+    rec = 0; top = 0
+    for st in m8p_stages():
+        ext, sz, ch = pac_locate(disc, f'STDATA/{st}.PAC'); pac = disc.read(ext, sz)
+        new = jpn_pac(pac, st); h, off, csz, pad = _pac_text(new)
+        assert len(new) == len(pac) and new[:off] == pac[:h] + new[h:h + 4] + pac[h + 4:off] and new[off + pad:] == pac[off + pad:], st
+        disc.write(ext, 0, new[:0x800]); disc.write(ext, off, new[off:off + pad])
+        rec += new != pac; top = max(top, csz)
+    return dict(jpn_pacs=rec, jpn_text_max=top)
+
+def jp_name_rows(disc, jp):
+    """Step 5's boot_labo rows: each pause-name animation step (US: the MEGA frame, JP: the JP EXE's ROCK frame),
+    with the next word unchanged. Checked: the JP steps sit in the same place in their animations (the step before is
+    the same word on both discs) and each ROCK frame's pieces are the same in the user's US PAC as on the JP disc."""
+    exe = RawTrack(jp).file('SLPS_006.30'); t0 = struct.unpack_from('<I', exe, 0x18)[0]
+    jw = lambda a: struct.unpack_from('<I', exe, 0x800 + a - t0)[0]
+    us5, us6 = (pac_chunks('psx', 'STAGE00')[t] for t in (5, 6))
+    jc = {t: b for t, o, b in unpac_bytes(RawTrack(jp).file('STDATA/STAGE00.PAC'))}
+    def frame(c5, c6, f):
+        ft = struct.unpack_from('<I', c6, 4 * JPN_PAUSE_SET)[0]; n, off = struct.unpack_from('<2H', c5, ft + 4 * f)
+        return c5[ft + off:ft + off + 4 * n]
+    rows = []
+    for a, j in zip(JPN_PAUSE_STEPS, JPN_PAUSE_JP):
+        u0, u1 = disc.exe_words(a, 2); pu = disc.exe_words(a - 4, 1)[0]
+        j0, j1, pj = jw(j), jw(j + 4), jw(j - 4)
+        assert (pu, u1, u0 & ~0x7FFF) == (pj, j1, j0 & ~0x7FFF), 'pause name step'
+        assert frame(us5, us6, j0 & 0x7FFF) == frame(jc[5], jc[6], j0 & 0x7FFF), 'pause name frame'
+        rows += [a, u0, u1, j0, u1]
+    return rows
+
+# Step 5: the lab's sign (LABO.PAC chunk 0x103, drawn as 16 x 16 cells): DR. LIGHT'S LAB -> DR. RIGHT'S LAB in the JP
+# title file. The sign's R (sign x 79-90) is copied over the L of LIGHT (x 108-119), rows 23-35, both on the sign's
+# plain background; JPN_SIGN_CELLS = the sign cells (sign x, y) of those boxes -> their tile's (u, v) in the chunk.
+JPN_SIGN_CELLS = {(64, 16): (192, 80), (80, 16): (208, 80), (96, 16): (224, 80), (112, 16): (240, 80),
+                  (64, 32): (160, 96), (80, 32): (176, 96), (96, 32): (192, 96), (112, 32): (208, 96)}
+JPN_SIGN_BOX = (79, 108, 23, 12, 13)                   # source x, destination x, y, width, height (sign pixels)
+JPN_SIGN_FP = ('58f203486828', 'e9dc874a9957')         # the two boxes on the US disc (R, L)
+
+def jpn_sign(c):
+    """LABO.PAC chunk 0x103 with the sign's L of LIGHT replaced by its R (4 bpp, the chunk's first page)."""
+    c = bytearray(c); xs, xd, y0, w, h = JPN_SIGN_BOX
+    def at(x, y):
+        u, v = JPN_SIGN_CELLS[(x // 16 * 16, y // 16 * 16)]; X, Y = u + x % 16, v + y % 16
+        return Y * 128 + X // 2, 4 * (X & 1)
+    def get(x, y): o, sh = at(x, y); return c[o] >> sh & 15
+    def box(x0): return [get(x0 + i, y0 + j) for j in range(h) for i in range(w)]
+    assert (fp(box(xs)), fp(box(xd))) == JPN_SIGN_FP, 'lab sign'
+    for j in range(h):
+        for i in range(w):
+            o, sh = at(xd + i, y0 + j); c[o] = c[o] & ~(15 << sh) | get(xs + i, y0 + j) << sh
+    return bytes(c)
+
+def drop_znull(disc):
+    """The new disc layout (README items 14-16, step 3): the silent last track ZNULL.DAT (CD track 3, read by
+    nothing, 02a) is left off: its ISO record (the root directory's last) is cleared and the PVD volume size ends with
+    END1.DA (track 2). The release writes Track 1 and Track 2 only (release_build)."""
+    rl, ro, ext, sz = disc.iso_record('ZNULL.DAT'); L = disc.read(rl, 2048)[ro]
+    sec = disc.read(rl, 2048); assert not any(sec[ro + L:]), 'ZNULL.DAT is not the last record'
+    disc.write(rl, ro, bytes(L))
+    e1 = disc.iso_record('END1.DA'); end = e1[2] + -(-e1[3] // 2048)
+    assert end + 150 == ext, 'track 3 follows track 2'
+    disc.write(16, 80, struct.pack('<I', end) + struct.pack('>I', end))
+    return dict(volume_sectors=end)
 
 @_memo
 def jp_logo_chunks(jp):
@@ -8850,6 +9337,8 @@ u32 boot_jmus[@JMUS_W@] __attribute__((aligned(4), section(".data"))) = {1};  /*
                      LBA and sectors of every music file and Saturn bank) for the JP sound sets; used with JAPANESE */
 u32 boot_jspu[1] __attribute__((aligned(4), section(".data"))) = {1};   /* the builder: the music bank's SPU address
                      after the JP common bank */
+u32 jp_cred[@JCW@] __attribute__((aligned(4), section(".data"))) = {1};   /* the builder: the credits' page state
+                     with the JP page timing (JAPANESE; the credits run with this overlay loaded) */
 u32 title_voice_w[4] __attribute__((aligned(4), section(".data"))) = {1};   /* the builder: the title's (count, sound),
                      then the JP title's second (count, sound) (0 without the JP disc) */
 void title_voice(u32 c)                        /* the title's voice, called with the counter it counts down: the US */
@@ -9050,7 +9539,7 @@ def m8k_overlay(mus_apply, workdir=None, base=M8K_BASE):
                      BLINK_ON_=str(M8K_BLINK[0]), BLINK_OFF_=str(M8K_BLINK[1]), HINT_Y_=str(M8K_HINT_XY[1]),
                      HINT_X_=str(M8K_HINT_XY[0]), HINT_PX_=str(hpx), MUS_=f'{MUS_DATA:#x}', G_=str(MUS_G), OV_=str(MUS_OV),
                      LEVELS_=f'{sum(1 << c_ for c_ in MUS_LEVELS):#x}u', BUF_=f'{BOOT_BUF:#x}', FILETAB_=f'{PSX_FILETAB:#x}u',
-                     E_=str(ENE_E), NJF_=str(JP_SWITCH_N), JMUS_W_=str(JP_MUS_N // 4), JMUS_N_=str(JP_MUS_N), PB_=str(MUS_PSXBASE),
+                     E_=str(ENE_E), NJF_=str(JP_SWITCH_N), JCW_=str(JP_CRED_W), JMUS_W_=str(JP_MUS_N // 4), JMUS_N_=str(JP_MUS_N), PB_=str(MUS_PSXBASE),
                      REC1_SPU_=f'{PSX_BGM_LOAD_RECS + 16 + 12:#x}', REC0_ID_=f'{psx_rec0_id():#x}', DESTP_=f'{PSX_STREAM_DEST:#x}',
                      BGM_DEST_=f'{PSX_BGM_DEST:#x}', PCOMMON_FILE_=f'{psx_pcommon_file():#x}', BANKNUM_=f'{PSX_BANK_NUM:#x}', SUBST_=f'{PSX_TITLE_SUBSTATE:#x}', BPRIMS_=f'{BOOT_PRIMS:#x}', V_=str(MUS_V), NHELP_=str(M8K_BOOT_NHELP), S_LOCK_=f'{M8K_BOOT_SOUNDS[3]:#x}', WAIT_=str(M8K_BOOT_WAIT), BLINK_=str(M8K_BOOT_BLINK), PBLINK_=str(M8K_BOOT_PRESS_BLINK), RAY_STEP_=str(M8K_BOOT_RAY_STEP),
                      FADE_=str(M8K_BOOT_FADE), S_ROW_=f'{M8K_BOOT_SOUNDS[0]:#x}',
@@ -9084,7 +9573,7 @@ def m8k_overlay(mus_apply, workdir=None, base=M8K_BASE):
     def put(sym, words, fmt):
         o = sy[sym] - base; b = struct.pack(f'<{len(words)}{fmt}', *words); out[o:o + len(b)] = b
     put('img_ps', ps, 'H'); put('img_sat', sa, 'H'); put('img_hint', hint, 'H'); put('boot_vfe', [0] * 6, 'I'); put('boot_labo', [0] * 5 * JP_SWITCH_N, 'I')
-    put('boot_jmus', [0] * (JP_MUS_N // 4), 'I'); put('boot_jspu', [0], 'I'); put('title_voice_w', [0] * 4, 'I')
+    put('boot_jmus', [0] * (JP_MUS_N // 4), 'I'); put('boot_jspu', [0], 'I'); put('jp_cred', [0] * JP_CRED_W, 'I'); put('title_voice_w', [0] * 4, 'I')
     return bytes(out), sy
 
 def m8k_demo_tail(demo_len, workdir=None):
@@ -9096,7 +9585,7 @@ def m8k_demo_tail(demo_len, workdir=None):
     vf = (sy['boot_vfe'] - PSX_FILETAB + 11) // 12                 # the boot data's virtual file entry (inside boot_vfe)
     return out + ovl, dict(tk_frame=base, tk_ovl_size=len(ovl), boot_screen=sy['boot_screen'], boot_vf=vf,
                            title_rec3=sy['title_rec3'], boot_vf_off=len(out) + PSX_FILETAB + 12 * vf - base, boot_labo_off=len(out) + sy['boot_labo'] - base,
-                           boot_jmus_off=len(out) + sy['boot_jmus'] - base, boot_jspu_off=len(out) + sy['boot_jspu'] - base,
+                           boot_jmus_off=len(out) + sy['boot_jmus'] - base, boot_jspu_off=len(out) + sy['boot_jspu'] - base, jcred_off=len(out) + sy['jp_cred'] - base, jp_cred=sy['jp_cred'],
                            tv_off=len(out) + sy['title_voice_w'] - base, title_voice=sy['title_voice'])
 
 def patch_m8_ticker(disc, lba, workdir=None, jp=None):
@@ -9149,7 +9638,7 @@ def patch_m8_ticker(disc, lba, workdir=None, jp=None):
         info.update(**{'jp_labo_' + k: v for k, v in jfiles[0][1][1].items()}, **{'jp_logo_' + k: v for k, v in jfiles[1][1][1].items()})
     info.update(demo_lba=lba, tk_sectors=nsec + bsec, tk_demo_size=len(demo), boot_lba=blba, **binfo,
                 jsw_row=m7len + info['boot_labo_off'] + 20 * len(JP_LOGO_FILES), jmus_at=m7len + info['boot_jmus_off'],
-                jspu_at=m7len + info['boot_jspu_off'])   # step 2's words (patch_jp_sound)
+                jspu_at=m7len + info['boot_jspu_off'], jcred_at=m7len + info['jcred_off'])   # steps 2 / 4's words (patch_jp_sound, patch_jp_ending)
     return info
 
 def sat_ill_image(n):
@@ -9632,9 +10121,16 @@ __attribute__((noinline, noipa)) u32 h_0027b0f8(u32 st, u32 b, u32 c, u32 d)
 extern char bonus_sttab[];
 static const u8 st_sat[ST_N_] = ST_SAT_;
 static const u8 st_mus[ST_N_] = ST_MUS_;
+/* The voice test's Wood Man / Cut Man entries (the Saturn table after the US list; m8v_voice): with JAPANESE all of
+   them as the JP Saturn lists them, with ENGLISH only those with sound on the US Saturn, mapped to their table entries.
+   The test screen's last entry (lifted code) follows the version. */
+#define VT_VER (*(volatile u8 *)VT_VER_)
+static const u8 vt_en[VT_NEN_] = VT_EN_;
+u32 vt_last(void) { return VT_VER ? VT_NJP_ - 1 : VT_NUS_ + VT_NEN_ - 1; }
 __attribute__((noinline, noipa)) u32 h_00209088(u32 n, u32 v, u32 c, u32 d)
 {
   n &= 0xFF;
+  if (v == 1 && !VT_VER && n >= VT_NUS_ && n < VT_NUS_ + VT_NEN_) n = vt_en[n - VT_NUS_];   /* ENGLISH: the entries with sound */
   if (v == 0) {
     const volatile u32 *t;
     if (n >= ST_N_) n = 0;
@@ -9691,7 +10187,7 @@ __attribute__((noinline, noipa)) u32 h_0600c85e(u32 bank, u32 snd, u32 c, u32 d)
   BANK_NUM = bank; BANK_ID = bank + 1;
   psx_vab_close(*(volatile s16 *)0x801C3358);
   *(volatile u32 *)0x8016D294 = 0x801378BC;
-  psx_stream(bank < BGM_FIRST_NEW_ ? 0x17 + bank : ((volatile u32 *)0x80137714)[bank]);   /* never taken: the US voice-test list has no bank at or above BGM_FIRST_NEW_; that address is now MUS_DATA */
+  psx_stream(bank < BGM_FIRST_NEW_ ? 0x17 + bank : CW_FILE0_ + bank - BGM_FIRST_NEW_);   /* music 0x46-0x49 (Wood Man's / Cut Man's entries): the virtual file entries bonus_main fills, as play_bgm's hook */
   SND_BUSY = 1;
   psx_task_start(1, voice_bank_task);
   return 0;
@@ -9898,6 +10394,8 @@ extern void bonus_menu(u32);
 extern void psx_stop_bgm(void);
 extern char bonus_music_vf[];                       /* linker symbol: address of the music entries in this overlay's file */
 extern u32 st_anim[];                                /* M8t5: the sound test's name animation (one step per entry, generated) */
+extern u32 vt_anim[];                                /* the voice test's name animation with ENGLISH (generated) */
+extern u32 st_anim_jp[], vt_anim_jp[];               /* both with JAPANESE: the Japanese names (generated) */
 void bonus_main(void)
 {
   u32 k;
@@ -9905,17 +10403,20 @@ void bonus_main(void)
   for (k = 0; k < 64; k++) m7b_p4tab[k] = ((void (**)(u32))0x8015029C)[k];
   m7b_p4tab[0x40] = bonus_p4_40; m7b_p4tab[0x41] = bonus_p4_41;
   /* M7e: the music virtual entries 0x46-0x49 (the same as the stage overlays'; filled in by the build) where the play_bgm
-     hook reads them, for the sound test's CUTMAN STAGE / WOODMAN STAGE (music 0x49 / 0x47) */
-  for (k = 0; k < 12; k++) ((volatile u32 *)0x801E4658)[k] = ((volatile u32 *)bonus_music_vf)[k];
+     hook reads them, for the sound test's CUTMAN STAGE / WOODMAN STAGE (music 0x49 / 0x47) and the voice test's Wood Man /
+     Cut Man entries; with JAPANESE the four after them (the JP banks: their Japanese lines) */
+  for (k = 0; k < 12; k++) ((volatile u32 *)0x801E4658)[k] = ((volatile u32 *)bonus_music_vf)[k + (VT_VER ? 12 : 0)];
   {
     /* the sound-test names play as steps of set 0xAD's animation 0 (the generated list replaces the EXE's while Bonus
-       Mode runs); every music file-table entry the sound test can switch is put back afterwards (st_restore) */
+       Mode runs), the voice test's as steps of animation 1 (ENGLISH's own list, JAPANESE's every entry with the
+       Japanese names, while Bonus Mode runs); every music file-table entry the sound test can switch is put back afterwards (st_restore) */
     volatile u32 *anim = (volatile u32 *)ST_ANIM_PTR_;
-    u32 a0 = *anim, j;
+    u32 a0 = anim[0], a1 = anim[1], j;
     for (j = 0; j < ST_NSW_; j++) { st_save[2 * j] = ((volatile u32 *)st_fe[j])[0]; st_save[2 * j + 1] = ((volatile u32 *)st_fe[j])[1]; }
-    *anim = (u32)st_anim;
+    anim[0] = (u32)(VT_VER ? st_anim_jp : st_anim);
+    anim[1] = (u32)(VT_VER ? vt_anim_jp : vt_anim);
     bonus_menu(0);                             /* Saturn 0x27AAD0: runs until its state 5 (EXIT) */
-    *anim = a0;
+    anim[0] = a0; anim[1] = a1;
     st_restore();
   }
 }
@@ -9932,6 +10433,11 @@ def m8s_glue_pairs(glue, sn):
                      ST_FE_='{' + ','.join(f'{fe(m):#x}' for m in fes) + '}', FILETAB_=f'{PSX_FILETAB:#x}',
                      PSX_MOVIE_TABLE_=f'{PSX_MOVIE_TABLE:#x}', BGM_FIRST_NEW_=f'{PSX_BGM_FIRST_NEW:#x}').items():
         glue = glue.replace(k, v)
+    vt = m8v_voice()                                  # the voice test's Wood Man / Cut Man entries
+    for k, v in dict(VT_VER_=f'{MUS_DATA + MUS_V:#x}', VT_NEN_=str(len(vt['en'])), VT_EN_='{' + ','.join(map(str, vt['en'])) + '}',
+                     VT_NJP_=str(vt['n_jp']), VT_NUS_=str(vt['n_us']),
+                     CW_FILE0_=f'{(M7E_MUSIC_VF - PSX_FILETAB) // 12:#x}').items():
+        assert k in glue; glue = glue.replace(k, v)
     return glue
 
 M7B_GLUE_SYMS = dict(psx_yield=0x800F7ECC, psx_stream=0x800FB9C0, psx_load_done=0x800FC1E0, psx_stop_bgm=0x800FCD84, psx_movie=0x800FD444,
@@ -10093,6 +10599,11 @@ def m7b_lift(pairs=None):
     glue = m8s_glue_pairs(glue, sn)
     glue = glue.replace('ST_ANIM_PTR_', f"{sn['anim_ptr']:#x}")
     glue += ('\nu32 st_anim[%d] __attribute__((section(".data"))) = {' % len(sn['steps'])) + ', '.join(f'{w:#x}' for w in sn['steps']) + '};\n'
+    ve = m8v_voice()['steps_en']                    # the voice test's names with ENGLISH
+    glue += ('\nu32 vt_anim[%d] __attribute__((section(".data"))) = {' % len(ve)) + ', '.join(f'{w:#x}' for w in ve) + '};\n'
+    sj, vj = m8j_steps(sn)                          # the Japanese names with JAPANESE
+    glue += ('\nu32 st_anim_jp[%d] __attribute__((section(".data"))) = {' % len(sj)) + ', '.join(f'{w:#x}' for w in sj) + '};\n'
+    glue += ('\nu32 vt_anim_jp[%d] __attribute__((section(".data"))) = {' % len(vj)) + ', '.join(f'{w:#x}' for w in vj) + '};\n'
     return '\n'.join(out) + '\n' + glue + '\n' + m7b_p4_loop_asm() + '\n' + '\n'.join(bodies), port
 
 
@@ -10154,6 +10665,61 @@ def m8s_names_pairs(pairs):
     new[-1] |= 0x8000
     return dict(entry=entry, anim_ptr=anims, steps=new, music=table, entries=entries, frames=frames)
 
+# ---- The voice test's Wood Man / Cut Man entries (README items 14-16). The Saturn voice table (0x27CDCC) holds them after
+# the US list (banks = music 0x46-0x49; the US Saturn wraps before them, the JP Saturn lists them all, named "Cut Man 1-8",
+# "Wood Man 1-8"); the EXE's set-0xAD animation 1 has one step per entry (frame = entry), and the frames after the US
+# list hold one placeholder piece each. JAPANESE lists every entry, ENGLISH only those whose sound plays on the US
+# Saturn (a sound-ID entry in the US bank: the others are muted there), numbered per boss from 1.
+M8V_NAMES = {0x46: 'WOOD MAN', 0x47: 'WOOD MAN', 0x48: 'CUT MAN', 0x49: 'CUT MAN'}   # by music bank (PSX_BGM_FIRST_NEW + k)
+
+def m8v_us_banks():
+    """The US banks of music 0x46-0x49 (as the stage overlays' entries)."""
+    return {0x46: build_boss_intro_bank('WOOD1.PAC')[0], 0x47: build_music_bank('WOOD2.PAC')[0],
+            0x48: build_boss_intro_bank('CUT1.PAC')[0], 0x49: build_music_bank('CUT2.PAC')[0]}
+
+@_memo
+def m8v_voice():
+    """The voice test's Wood Man / Cut Man entries: n_us (the US list), n_jp (every entry), en (the table entries
+    ENGLISH lists), names {frame: text} (one per entry after the US list), steps_en (ENGLISH's animation 1)."""
+    ps = Psx(); a1 = ps.exe.u32(ps.exe.u32(0x8014FF74 + 4 * M8S_SET) + 4); steps = []
+    while True:
+        w = ps.exe.u32(a1 + 4 * len(steps)); steps.append(w)
+        if w & 0x8000: break
+    n_jp = len(steps); assert [w & 0x7FFF for w in steps] == list(range(n_jp))
+    raw = Sat().raw(0x27CDCC, 4 * n_jp); tab = [struct.unpack_from('>HH', raw, 4 * i) for i in range(n_jp)]
+    n_us = next(i for i, (b, s) in enumerate(tab) if b in M8V_NAMES)
+    assert all(b in M8V_NAMES for b, s in tab[n_us:]) and not any(b in M8V_NAMES for b, s in tab[:n_us])
+    us = m8v_us_banks(); ids = {b: {t: c for t, o, c in unpac_bytes(p)}[5] for b, p in us.items()}
+    names, cnt, en, cnt_en, fr_en = {}, collections.Counter(), [], collections.Counter(), []
+    first = {}
+    for i in range(n_us, n_jp):
+        b, snd = tab[i]; nm = M8V_NAMES[b]; cnt[nm] += 1; assert cnt[nm] < 10
+        names[i] = f'{nm} {cnt[nm]}'; first.setdefault(nm, i)
+        assert names[i] == f'{nm} {i - first[nm] + 1}'        # each boss's entries together
+        if any(ids[b][4 * snd:4 * snd + 4]): en.append(i); cnt_en[nm] += 1; fr_en.append(first[nm] + cnt_en[nm] - 1)
+    st = [w & ~0x8000 for w in steps[:n_us]] + [(steps[f] & ~0x7FFF & ~0x8000) | f for f in fr_en]
+    st[-1] |= 0x8000
+    return dict(n_us=n_us, n_jp=n_jp, en=en, names=names, steps_en=st)
+
+def m8v_pieces(fr, text):
+    """Pieces of a voice-test name in the layout of the existing ones (words 8 px a letter, the word gap and the number's
+    x as in CLOWN MAN 1, entry 0x27), letters from names whose text is known."""
+    def word(f, t):
+        pcs = sorted(fr[f], key=lambda p: p[2]); letters = [c for c in t if c != ' ']
+        assert len(pcs) == len(letters), (hex(f), t)
+        return pcs, {c: p for c, p in zip(letters, pcs)}
+    ref, m = word(0x27, 'CLOWN MAN 1')
+    for f, t in ((0x12, 'DUO 1'), (0x31, 'TENGU MAN 1')) + tuple((k, f'MEGAMAN {k + 1}') for k in range(9)):
+        m.update({c: p for c, p in word(f, t)[1].items() if c not in m})
+    gap = ref[5][2] - ref[4][2]; x0, y0, xn = ref[0][2], ref[0][3], ref[-1][2]
+    words = text.split(' '); out = []; x = x0
+    for w in words[:-1]:
+        for c in w: t, b1 = m[c][0], m[c][1]; out.append((t, b1, x, y0)); x += M8S_STEP
+        x += gap - M8S_STEP
+    assert x - gap + M8S_STEP < xn and len(words[-1]) == 1
+    c = words[-1]; out.append((m[c][0], m[c][1], xn, y0))
+    return out
+
 def m8s_suffix_pieces(base, suffix):
     """Pieces of a name frame `base` followed by a word gap and `suffix` (font letters, the tool's glyphs)."""
     out = list(base); x = max(p[2] for p in base) + M8S_WORD_GAP; y = base[0][3]; b1 = base[0][1] & 0xFC
@@ -10176,16 +10742,108 @@ def m8s_put_glyphs(g):
                 img[8 * y + x // 2] |= v << (4 * (x & 1))
         psx_put_tile(g, tl, bytes(img))
 
+# ---- The Japanese names in the sound and voice tests (README items 14-16, with JAPANESE): the names the JP Saturn's
+# Bonus Mode gives in katakana, written in the US name font (as the dialogue's Japanese names): Rockman, Forte, Dr. Right,
+# Blues, Rightot; in the sound test Dr. Right's lab and Forte. New frames of set 0xAD after the sound test's pairs, and
+# with JAPANESE the bonus overlay's own animations (st_anim_jp, vt_anim_jp) show them in place of the US frames.
+M8J_VOICE_US = (('MEGAMAN', 15), ('DR. WILY', 3), ('DUO', 2), ('BASS', 3), ('DR. LIGHT', 0), ('ROLL', 2), ('PROTOMAN', 0),
+                ('RUSH', 0), ('AUTO', 0), ('EDDIE', 0), ('FROST MAN', 9), ('CLOWN MAN', 10))
+                                                                 # the US voice list's first entries (0 = no number)
+M8J_VOICE_TAIL = ('READY', 'JUMP', 'SLIDE', 'GORI-THREE')        # its last four entries
+M8J_VOICE = {'MEGAMAN': 'ROCKMAN', 'BASS': 'FORTE', 'DR. LIGHT': 'DR. RIGHT', 'PROTOMAN': 'BLUES', 'AUTO': 'RIGHTOT'}
+M8J_SOUND = {"DR. LIGHT'S LAB": "DR. RIGHT'S LAB", 'BASS': 'FORTE'}   # sound-test names (by the Saturn table's entry)
+M8J_SOUND_US = {2: "DR. LIGHT'S LAB", 25: 'BASS'}               # their entries in the Saturn's sound-test table
+
+def m8j_voice_texts():
+    """{entry: (US text, Japanese text)} of the voice-test entries whose name changes with JAPANESE, and {entry: US
+    text} of every entry whose text is known (letters for the new names)."""
+    n_us = m8v_voice()['n_us']; known, chg, e = {}, {}, 0
+    for nm, n in M8J_VOICE_US:
+        for k in range(max(n, 1)):
+            t = f'{nm} {k + 1}' if n else nm; known[e] = t
+            if nm in M8J_VOICE: chg[e] = (t, t.replace(nm, M8J_VOICE[nm], 1))
+            e += 1
+    for k, t in enumerate(M8J_VOICE_TAIL): known[n_us - len(M8J_VOICE_TAIL) + k] = t
+    return chg, known
+
+def m8j_plan(sn):
+    """New frame numbers of the Japanese names: voice {entry: frame}, sound {old frame: new frame} (the sound test's
+    paired entries get a (PSX) and a (SAT) frame each), in the order m8j_frames builds them."""
+    f = M8S_PAIR_FRAME0 + len(sn['frames']); voice, sound = {}, {}
+    for e in sorted(m8j_voice_texts()[0]): voice[e] = f; f += 1
+    for i in sorted(M8J_SOUND_US):
+        sound[M8S_FIRST_FRAME + i] = f; f += 1
+        if i in sn['frames']: sound[sn['frames'][i]] = f; f += 1
+    return dict(voice=voice, sound=sound, end=f)
+
+def m8j_letters(fr):
+    """{letter: (tile, byte 1)} of the name font, read from name frames whose text is known; K (in no US name) is the
+    font tile between J and L."""
+    m = {}
+    def word(f, t):
+        pcs = sorted(fr[f], key=lambda p: p[2]); letters = [c for c in t if c != ' ']
+        assert len(pcs) == len(letters), (hex(f), t)
+        for c, p in zip(letters, pcs): m.setdefault(c, (p[0], p[1]))
+    for e, t in m8j_voice_texts()[1].items(): word(e, t)
+    for i, t in M8J_SOUND_US.items(): word(M8S_FIRST_FRAME + i, t)
+    assert m['L'][0] == m['J'][0] + 2 and m['L'][1] == m['J'][1] and 'K' not in m
+    m['K'] = (m['J'][0] + 1, m['J'][1])
+    return m
+
+def m8j_retext(pcs, old, new, m):
+    """Pieces of a name frame with text `old` rewritten to `new`: same layout letter for letter when the words have the
+    same lengths, else the first word's letters from its x at the font's step with any number pieces kept."""
+    pcs = sorted(pcs, key=lambda p: p[2]); lo = [c for c in old if c != ' ']
+    assert len(pcs) == len(lo), (old, len(pcs))
+    if [len(w) for w in old.split(' ')] == [len(w) for w in new.split(' ')]:
+        return [(m[c][0], m[c][1], p[2], p[3]) for c, p in zip([c for c in new if c != ' '], pcs)]
+    ow, nw = old.split(' '), new.split(' ')
+    assert ow[1:] == nw[1:] and (len(ow) == 1 or (len(ow) == 2 and ow[1].isdigit())), (old, new)
+    num = pcs[len(ow[0]):]; x0, y0 = pcs[0][2], pcs[0][3]
+    out = [(m[c][0], m[c][1], x0 + M8S_STEP * k, y0) for k, c in enumerate(nw[0])]
+    assert not num or out[-1][2] + M8S_STEP < num[0][2]
+    return out + num
+
+def m8j_frames(fr, sn):
+    """The Japanese name frames {frame: pieces} (m8j_plan), from the US frames `fr` before the sound test's suffixes."""
+    plan = m8j_plan(sn); m = m8j_letters(fr); out = {}
+    for e, (old, new) in m8j_voice_texts()[0].items(): out[plan['voice'][e]] = m8j_retext(fr[e], old, new, m)
+    for i, old in M8J_SOUND_US.items():
+        base = m8j_retext(fr[M8S_FIRST_FRAME + i], old, M8J_SOUND[old], m)
+        if i in sn['frames']:
+            out[plan['sound'][M8S_FIRST_FRAME + i]] = m8s_suffix_pieces(base, '(PSX)')
+            out[plan['sound'][sn['frames'][i]]] = m8s_suffix_pieces(base, '(SAT)')
+        else: out[plan['sound'][M8S_FIRST_FRAME + i]] = base
+    assert sorted(out) == list(range(M8S_PAIR_FRAME0 + len(sn['frames']), plan['end']))
+    return out
+
+def m8j_steps(sn):
+    """With JAPANESE: the sound test's animation (st_anim with the new frames) and the voice test's (the EXE's animation
+    1, one step per entry, with the new frames)."""
+    plan = m8j_plan(sn); ps = Psx(); a1 = ps.exe.u32(ps.exe.u32(0x8014FF74 + 4 * M8S_SET) + 4); vs = []
+    while True:
+        w = ps.exe.u32(a1 + 4 * len(vs)); vs.append(w)
+        if w & 0x8000: break
+    sw = lambda w, mp: (w & ~0x7FFF) | mp.get(w & 0x7FFF, w & 0x7FFF)
+    st = [sw(w, plan['sound']) for w in sn['steps']]
+    vt = [sw(w, plan['voice']) for w in vs]
+    assert sum(1 for a, b in zip(st, sn['steps']) if a != b) == len(plan['sound']) and sum(1 for a, b in zip(vt, vs) if a != b) == len(plan['voice'])
+    return st, vt
+
 def m8s_slabo_pairs(c5, c6, g, sn):
     """The sound test's names in the converted SLABO chunks (5 = frames, 0x101 = font page `g`): set 0xAD's frame table is rebuilt at the end of chunk 5 with room for the
     new frames (chunk 6 points at it); every frame's pieces are copied after it, the paired names get their suffixes."""
     fr = m8s_frames((bytes(c5), bytes(c6)))
     assert len(fr) == M8S_PAIR_FRAME0
     m8s_put_glyphs(g)
+    for f, t in m8v_voice()['names'].items():      # the voice test's Wood Man / Cut Man names
+        assert len(fr[f]) == 1; fr[f] = m8v_pieces(fr, t)
+    jf = m8j_frames(fr, sn)                       # the Japanese names (frames after the sound test's pairs)
     for i, f in sn['frames'].items():
         base = fr[M8S_FIRST_FRAME + i]
         fr[M8S_FIRST_FRAME + i] = m8s_suffix_pieces(base, '(PSX)')
         fr[f] = m8s_suffix_pieces(base, '(SAT)')
+    fr.update(jf)
     n = max(fr) + 1; assert sorted(fr) == list(range(n))
     while len(c5) % 4: c5.append(0)
     nfo = len(c5); tab = bytearray(4 * n); body = bytearray()
@@ -10214,11 +10872,12 @@ def m8s_font_tiles():
 
 def m8s_patch_st(csrc, last):
     """The lifted test screen 0x27B0F8: the sound test's last entry (the Saturn's r6 = 0x1F before the shared
-    up/down routine 0x27B2BE; the voice test's is 0x63) becomes `last`."""
+    up/down routine 0x27B2BE) becomes `last`; the voice test's (the US Saturn's 0x63) follows the version (vt_last in
+    the glue: JAPANESE every Wood Man / Cut Man entry, ENGLISH those with sound)."""
     s = csrc.index('void bonus_st(u32 obj)'); e = csrc.index('\nvoid ', s + 10)
-    body = csrc[s:e]; old = 'L_27b1aa:\n  r6 = 0x1f;'
-    assert body.count(old) == 1 and body.count('r6 = 0x63;') == 1 and last < 0x63
-    return csrc[:s] + body.replace(old, 'L_27b1aa:\n  r6 = 0x%x;' % last) + csrc[e:]
+    body = csrc[s:e]; old = 'L_27b1aa:\n  r6 = 0x1f;'; vold = 'r6 = %#x;' % (m8v_voice()['n_us'] - 1)
+    assert body.count(old) == 1 and body.count(vold) == 1 and last < m8v_voice()['n_us'] - 1
+    return csrc[:s] + body.replace(old, 'L_27b1aa:\n  r6 = 0x%x;' % last).replace(vold, 'r6 = vt_last();') + csrc[e:]
 
 def m8s_frames(c56):
     """Decode the animation frames of the stage 8 sprite set from chunks 5 and 6 into per-frame part lists."""
@@ -10349,7 +11008,7 @@ def build_m7b_bonus(workdir=None, pairs=None):
         data, sy = m7_compile([('m7b_bonus.c', csrc)], 'bonus', M7_BONUS_BASE, dict(syms, bonus_slabo_vf=vf, bonus_ill_vf=vf + 1,
                                                                                     bonus_letter_vf=vf + 1 + M7C_ILL_COUNT,
                                                                                     bonus_music_vf=mvf,
-                                                                                    bonus_sttab=mvf + 48 if vf else 0),
+                                                                                    bonus_sttab=mvf + 96 if vf else 0),
                               'bonus_main', wd)
         assert sy['bonus_main'] == M7_BONUS_BASE
         out = bytearray(data)
@@ -10358,7 +11017,7 @@ def build_m7b_bonus(workdir=None, pairs=None):
         while (M7_BONUS_BASE + len(out) - PSX_FILETAB) % 12: out += bytes(4)
         vf_off = len(out); new_vf = (M7_BONUS_BASE + vf_off - PSX_FILETAB) // 12
         out += bytes(12 * (1 + M7C_ILL_COUNT + nletter))   # SLABO, then ILL00-29 (M7c), then the LETTER files (M7d)
-        music_off = len(out); out += bytes(12 * 4)          # M7e: copies of the music 0x46-0x49 entries (bonus_main moves them)
+        music_off = len(out); out += bytes(12 * 8)          # M7e: copies of the music 0x46-0x49 entries (bonus_main moves them), then the JP ones
         st_off = len(out); out += bytes(12 * nst)           # (file entry address, LBA, size) per sound-test entry
         if new_vf == vf: break
         vf = new_vf
@@ -10483,7 +11142,8 @@ RELEASE_IN_MD5 = {'psx': '4e9e6dcf27ea0e15c5f4d1f93c800378', 'sat': 'a4d575cd681
                   'jp': '344c936c22eae6366af2ba77ddab2a29',   # jp: Rockman 8: Metal Heroes (Japan), optional
                   'jpsat': 'afa3fc604ddbcb5783f778d2634c5064'}   # jpsat: the same on the Saturn, optional (with jp)
 RELEASE_AUDIO_MD5 = {'psx': {2: 'a75dcbb5c831a966c47563e7ea4150c9', 3: '2d7b5e8e94a91bf5423b2356f6a34863'},
-                     'sat': {2: 'a2201327867523e4e31de62c445e2996'}}
+                     'sat': {2: 'a2201327867523e4e31de62c445e2996'},
+                     'jp': {2: '6edb62869b5d6adf05b4aadebe99d617', 3: 'f0e12267d54a0e3ea83627c2dc7484c2', 4: '2d7b5e8e94a91bf5423b2356f6a34863'}}
 RELEASE_OUT_MD5 = 'cf66669708e23f3eb3d0de5b7579996c'
 RELEASE_NAME = 'Mega Man 8 - Complete'
 _RAW_SYNC = b'\x00' + b'\xff' * 10 + b'\x00'
@@ -10664,7 +11324,9 @@ def progress(phase, done=0, total=1, note=''):
 
 def release_build(discs, out_dir, keep_work=False):
     """The release build (no debug options): extracts the user's discs into $MM8_WORK, builds the patched PSX
-    Track 1, checks it (check_build) and writes a complete bin/cue (Track 1 new, Tracks 2-3 copied) into out_dir."""
+    Track 1, checks it (check_build) and writes a complete bin/cue (Track 1 new, Track 2 copied; the silent Track 3 is
+    left off, drop_znull; with the JP disc its Tracks 2-3, the JP ending song, as Tracks 3-4; then a short silent
+    last track, SILENT_TAIL_SECTORS) into out_dir."""
     import shutil, tempfile
     pcue, ptr = discs['psx']; scue, st = discs['sat']
     for t in ptr[1:]:
@@ -10705,20 +11367,32 @@ def release_build(discs, out_dir, keep_work=False):
             build_image(psx_t1, out_t1, saturn_music=banks, jp=jp_t1, jp_sat=jps_t1)
             progress('check', 0, 1, 'Checking the new image')
             check_build(psx_t1, out_t1, saturn_music=banks, jp=jp_t1, jp_sat=jps_t1)
-        progress('write', 0, len(ptr), 'Writing the tracks')
+        keep = [(t['no'], t) for t in ptr[1:] if t['no'] != PSX_ZNULL_TRACK]
+        if jp_t1:                          # step 4: the JP ending song, the JP disc's tracks 2-3 as tracks 3-4
+            jtr = {t['no']: t for t in discs['jp'][1]}; secs = jp_end_tracks(jp_t1)[1]
+            for k, no in enumerate((2, 3)):
+                t = jtr[no]
+                if t['end'] - t['start'] != (150 + secs[k]) * 2352 or t['idx'].get(1) != t['start'] + 150 * 2352:
+                    raise SystemExit(f'{discs["jp"][0]}: Track {no} is not laid out as the Redump dump (a 2-second pregap, then '
+                                     f'{secs[k]} sectors); the builder needs that track as Redump has it')
+                keep.append((len(keep) + 2, t))
+        progress('write', 0, len(keep) + 1, 'Writing the tracks')
         lines = [f'FILE "{t1_name}" BINARY', f'  TRACK 01 {ptr[0]["mode"]}', '    INDEX 01 00:00:00']
         tf = lambda b: '%02d:%02d:%02d' % (b // 2352 // 75 // 60, b // 2352 // 75 % 60, b // 2352 % 75)
-        for t in ptr[1:]:
-            name = f'{RELEASE_NAME} (Track {t["no"]}).bin'
+        for no, t in keep:
+            name = f'{RELEASE_NAME} (Track {no}).bin'
             _copy_range(t['file'], t['start'], t['end'], os.path.join(out_dir, name))
-            progress('write', t['no'] - 1, len(ptr), 'Writing the tracks')
-            lines += [f'FILE "{name}" BINARY', f'  TRACK {t["no"]:02d} {t["mode"]}']
+            progress('write', no - 1, len(keep) + 1, 'Writing the tracks')
+            lines += [f'FILE "{name}" BINARY', f'  TRACK {no:02d} {t["mode"]}']
             for i, b in sorted(t['idx'].items()): lines.append(f'    INDEX {i:02d} {tf(b - t["start"])}')
+        no = len(keep) + 2; name = f'{RELEASE_NAME} (Track {no}).bin'   # the silent last track (SILENT_TAIL_SECTORS)
+        with open(os.path.join(out_dir, name), 'wb') as f: f.write(bytes(2352 * SILENT_TAIL_SECTORS))
+        lines += [f'FILE "{name}" BINARY', f'  TRACK {no:02d} AUDIO', '    INDEX 00 00:00:00', '    INDEX 01 00:02:00']
         with open(os.path.join(out_dir, f'{RELEASE_NAME}.cue'), 'w', newline='\r\n') as f: f.write('\n'.join(lines) + '\n')
         with open(out_t1, 'rb') as f:
             h = hashlib.md5()
             for b in iter(lambda: f.read(1 << 22), b''): h.update(b)
-        progress('write', len(ptr), len(ptr), 'Writing the tracks')
+        progress('write', len(keep) + 1, len(keep) + 1, 'Writing the tracks')
         return h.hexdigest()
     finally:
         PROGRESS.close(); PROGRESS = None
