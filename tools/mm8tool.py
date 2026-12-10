@@ -3280,6 +3280,7 @@ def build_image(src_bin, out_bin, workdir=None, extra_patches=(), saturn_music=N
     jsec = jp_sound_sectors(jp, sat_jp) + sum(sectors(len(b)) for b in cw_jp.values()) if jp else 0
     ext = PSX_EXTEND_SECTORS + -(-(sum(sectors(len(b)) for b in saturn_music.values()) + jsec + SAT_MUSIC_SPARE) // 1024) * 1024
     if jp: ext += -(-jp_movie_sectors(jp) // 1024) * 1024                 # step 3: the JP movies (rounded on their own)
+    if jp: ext += -(-jp_gi_sectors(jp) // 1024) * 1024                    # item 14: GAME INFORMATION's advert (on its own)
     extend_track1(disc, ext)
     drop_znull(disc)                                                      # step 3: the new disc layout
     assert disc.file_entry(PSX_STAGE08_FILE) == PSX_STAGE08_ENTRY, 'unexpected STAGE08 table entry (already patched?)'
@@ -3365,6 +3366,7 @@ def build_image(src_bin, out_bin, workdir=None, extra_patches=(), saturn_music=N
         bj = struct.pack('<12I', *[x for k in JP_CW_BONUS for x in (*js['jp_cw'][k], 4)])   # Bonus Mode's JP 0x46-0x49
         disc.write(info['m7_bonus_lba'], info['m7_music_vf_off'] + 48, bj)
         jm = patch_jp_movies(disc, nxt, jp, m8k); nxt += jm['jp_movie_sectors']; info.update(jm)   # step 3: the movies
+        disc.write(info['m7_bonus_lba'], info['m7_gi_off'], struct.pack('<3I', *jp_gi_words(disc, jp, jm['jp_gi'][0])))   # item 14
         je = patch_jp_ending(disc, nxt, jp, m8k); nxt += je['jp_end_sectors']; info.update(je)     # step 4: the ending
         info.update(patch_jp_names(disc, jp, m8k))                                          # step 5: the names in the dialogue
     info.update(patch_resident(disc, (m8t['tengu_lba'], m8t['tengu_size']), sat, m8k['boot_screen'], workdir))   # resident code: water dispatcher, item 11
@@ -3560,6 +3562,9 @@ def _check_build_patches(demo_tail, disc, od, out, saturn_music, tg, vf, jp=None
     jvf = dict(zip(JP_CW_ORDER, out.pop('jp_vf')))       # with JAPANESE: the stage overlays' JP entries (zero without the JP disc)
     assert [struct.unpack_from('<3I', bonus, mo + 48 + 12 * k) for k in range(4)] == [jvf[k] for k in JP_CW_BONUS], 'bonus JP music entries'
     want_bonus[mo:mo + 96] = bonus[mo:mo + 96]
+    go_ = i7['gi_off']                            # item 14: GAME INFORMATION's advert (zero without the JP disc)
+    assert list(struct.unpack_from('<3I', bonus, go_)) == (jp_gi_words(disc, jp, out['jp_gi'][0]) if jp else [0, 0, 0]), 'GAME INFORMATION entry'
+    want_bonus[go_:go_ + 12] = bonus[go_:go_ + 12]
     so_, ne = i7['st_off'], i7['st_entries']; satm = {}   # the sound test's table = the placed banks / the user's PSX entries
     for k, (i, m, v) in enumerate(m8s_names(pairs)['entries']):
         a, l, z = struct.unpack_from('<3I', bonus, so_ + 12 * k)
@@ -3620,8 +3625,13 @@ def _check_jp_movies(disc, jp, rows, form2):
         for k in range(n):
             o = (l_ + k) * 2352
             assert disc.d[o + 12:o + 16] == m2_header(l_ + k) and disc.d[o + 16:o + 2352] == raw[k * 2352 + 16:(k + 1) * 2352], f'JP movie {e} sector {k}'
-    assert set(form2) <= secs and len(secs) == sum(n for _, _, n in jp_movie_list(jp)), 'Form-2 sectors outside the JP movies'
-    return dict(jp_movies=list(zip(lbas, [n for _, _, n in jp_movie_list(jp)])), jp_movie_form2=len(form2))
+    gx, gn = jp_gi_extent(jp); gl = lbas[-1] + jp_movie_list(jp)[-1][2]   # item 14: GAME INFORMATION's advert after them
+    raw = jp_movie_raw(jp, gx, gn); secs.update(range(gl, gl + gn))
+    for k in range(gn):
+        o = (gl + k) * 2352
+        assert disc.d[o + 12:o + 16] == m2_header(gl + k) and disc.d[o + 16:o + 2352] == raw[k * 2352 + 16:(k + 1) * 2352], f'JP advert sector {k}'
+    assert set(form2) <= secs and len(secs) == sum(n for _, _, n in jp_movie_list(jp)) + gn, 'Form-2 sectors outside the JP movies'
+    return dict(jp_movies=list(zip(lbas, [n for _, _, n in jp_movie_list(jp)])), jp_gi=(gl, gn), jp_movie_form2=len(form2))
 
 def _check_jp_ending(disc, jp, rows, cred, cred_at):
     """check_build, step 4: the JP ENDING.PAC copy (= a fresh build from the image's own ENDING.PAC), the credits'
@@ -8087,7 +8097,8 @@ def patch_jp_movies(disc, lba, jp, m8k):
         lbas.append(l_); l_ += place_raw(disc, l_, jp_movie_raw(jp, ext, n))
     words = jp_movie_rows(disc, jp, lbas)
     disc.write(disc.file_entry(PSX_DEMO_FILE)[0], m8k['jsw_row'] + 20, struct.pack(f'<{len(words)}I', *words))
-    return dict(jp_movies=list(zip(lbas, [n for _, _, n in jp_movie_list(jp)])), jp_movie_sectors=l_ - lba)
+    gx, gn = jp_gi_extent(jp); gl = l_; l_ += place_raw(disc, l_, jp_movie_raw(jp, gx, gn))   # item 14: the advert after them
+    return dict(jp_movies=list(zip(lbas, [n for _, _, n in jp_movie_list(jp)])), jp_gi=(gl, gn), jp_movie_sectors=l_ - lba)
 
 def _jp_exe_words(jp):
     """A reader of the JP disc's EXE: (address, n) -> n words."""
@@ -10199,11 +10210,49 @@ __attribute__((noinline, noipa)) /* Saturn 0x06017FFC(name) = play a Cinepak mov
    1 = Start / x); the bonus screen sets the row's flag to 1 while the movie plays, then puts it back (data only). */
 extern void psx_movie(u32 entry);
 #define MOVIE_FLAG(n) (((volatile u8 *)PSX_MOVIE_TABLE_)[4 * (n) + 1])
+/* GAME INFORMATION (README item 14): with JAPANESE and the JP disc's adverts on the disc, the ANIMATION screen gets a
+   6th movie before EXIT. gi_ent = the advert's LBA, size (2336-byte units) and movie-table row (entry 3, flag 1 =
+   Start / x, the JP disc's stop frame), filled in by the build (zero without the JP disc). The lifted screen reads its
+   last cursor value (gi_last), its spawn lists (gi_ptrs: screen 5 with GAME INFORMATION, EXIT and PRESS START one row lower), the head
+   cursor's y table (gi_ytab) and the movie names (gi_names) through these functions (m7g_patch_anim). */
+u32 gi_ent[3] __attribute__((section(".data"))) = {0, 0, 0};
+static u8 gi_scr __attribute__((section(".data"))) = 0;          /* the screen the spawner set up last */
+static u32 gi_tab[6] __attribute__((section(".data"))) = {0};
+static u32 gi_nm[6] __attribute__((section(".data"))) = {0};
+extern u8 gi_list[], gi_y[];                                     /* generated: screen 5's list, the head's 7 rows */
+#define GI_ON (VT_VER && gi_ent[0])
+u32 gi_last(void) { return GI_ON ? 6 : 5; }
+u32 gi_ptrs(u32 scr)
+{
+  u32 k;
+  gi_scr = scr;
+  for (k = 0; k < 6; k++) gi_tab[k] = sat_ptrs[k];
+  if (GI_ON) gi_tab[5] = (u32)gi_list;
+  return (u32)gi_tab;
+}
+u32 gi_ytab(void) { return GI_ON && gi_scr == 5 ? (u32)gi_y : (u32)sat_data + GI_YOFF_; }
+u32 gi_names(void)
+{
+  u32 k;
+  for (k = 0; k < 5; k++) gi_nm[k] = ((u32 *)((u32)sat_data + GI_NOFF_))[k];
+  gi_nm[5] = 0x27BE7C + 12 * 5;
+  return (u32)gi_nm;
+}
 __attribute__((noinline, noipa)) u32 h_06017ffc(u32 name, u32 b, u32 c, u32 d)
 {
   u32 n = (name - 0x27BE7C) / 12;
   u8 f;
-  if (name < 0x27BE7C || n >= 5 || name != 0x27BE7C + 12 * n) return 0;
+  if (name < 0x27BE7C || n > 5 || name != 0x27BE7C + 12 * n) return 0;
+  if (n == 5) {                                /* GAME INFORMATION: movie entry 3 and its table row point at the advert
+                                                  while it plays, then are put back (data only) */
+    volatile u32 *fe = (volatile u32 *)GI_FE_, *row = (volatile u32 *)PSX_MOVIE_TABLE_;
+    u32 a = fe[0], s = fe[1], r = row[0];
+    if (!GI_ON) return 0;
+    fe[0] = gi_ent[0]; fe[1] = gi_ent[1]; row[0] = gi_ent[2];
+    psx_movie(3);
+    fe[0] = a; fe[1] = s; row[0] = r;
+    return 0;
+  }
   f = MOVIE_FLAG(n);
   MOVIE_FLAG(n) = 1;
   psx_movie(3 + n);
@@ -10396,6 +10445,7 @@ extern char bonus_music_vf[];                       /* linker symbol: address of
 extern u32 st_anim[];                                /* M8t5: the sound test's name animation (one step per entry, generated) */
 extern u32 vt_anim[];                                /* the voice test's name animation with ENGLISH (generated) */
 extern u32 st_anim_jp[], vt_anim_jp[];               /* both with JAPANESE: the Japanese names (generated) */
+extern u32 gi_anim[];                                /* set 0xA9's animation 0 with GAME INFORMATION (generated) */
 void bonus_main(void)
 {
   u32 k;
@@ -10412,11 +10462,15 @@ void bonus_main(void)
        Japanese names, while Bonus Mode runs); every music file-table entry the sound test can switch is put back afterwards (st_restore) */
     volatile u32 *anim = (volatile u32 *)ST_ANIM_PTR_;
     u32 a0 = anim[0], a1 = anim[1], j;
+    volatile u32 *a9 = (volatile u32 *)GI_ANIM_PTR_;   /* set 0xA9's animation 0 (one step per frame) with the GAME
+                                                         INFORMATION frame added (gi_anim, generated) */
+    u32 a9s = a9[0];
     for (j = 0; j < ST_NSW_; j++) { st_save[2 * j] = ((volatile u32 *)st_fe[j])[0]; st_save[2 * j + 1] = ((volatile u32 *)st_fe[j])[1]; }
     anim[0] = (u32)(VT_VER ? st_anim_jp : st_anim);
     anim[1] = (u32)(VT_VER ? vt_anim_jp : vt_anim);
+    a9[0] = (u32)gi_anim;
     bonus_menu(0);                             /* Saturn 0x27AAD0: runs until its state 5 (EXIT) */
-    anim[0] = a0; anim[1] = a1;
+    anim[0] = a0; anim[1] = a1; a9[0] = a9s;
     st_restore();
   }
 }
@@ -10597,6 +10651,7 @@ def m7b_lift(pairs=None):
             .replace('PAD_MAP', '{' + ', '.join(f'{{{p:#x}, {s:#x}}}' for p, s in M7B_PAD_MAP) + '}'))
     sn = m8s_names(pairs)                           # the sound test with both versions of every song
     glue = m8s_glue_pairs(glue, sn)
+    glue = gi_glue(glue, port)                      # GAME INFORMATION on the ANIMATION screen
     glue = glue.replace('ST_ANIM_PTR_', f"{sn['anim_ptr']:#x}")
     glue += ('\nu32 st_anim[%d] __attribute__((section(".data"))) = {' % len(sn['steps'])) + ', '.join(f'{w:#x}' for w in sn['steps']) + '};\n'
     ve = m8v_voice()['steps_en']                    # the voice test's names with ENGLISH
@@ -10987,7 +11042,178 @@ def m7b_slabo_pac(pairs=None):
     tri = lambda v: M7C_TRI_MAP.get(v, v)
     psx_put_tile(g, M7C_TRI_TILE, bytes(tri(b & 15) | tri(b >> 4) << 4 for b in psx_tile(g, M7C_TRI_SRC)))
     m8s_slabo_pairs(c5, c6, g, m8s_names(pairs))   # the sound test's names, both versions of every song
+    gi_slabo(c5, c6)                               # GAME INFORMATION's label (set 0xA9)
     return pac_build([(t, bytes(b)) for t, b in ch])
+
+# ---- GAME INFORMATION (README item 14): the JP PSX disc's adverts (MOVIE/ROCKBC.STR: the Rockman Battle & Chase and
+# Super Adventure Rockman previews, the JP title menu's GAME INFORMATION) as a 6th movie on Bonus Mode's ANIMATION screen,
+# before EXIT, with JAPANESE only (gi_* in M7B_GLUE_C). The rows keep their 24-px step: EXIT moves down one step and
+# the PRESS START line sits as far below EXIT as EXIT's letters sit below GAME INFORMATION's (gi_ink); the label is a
+# new frame of set 0xA9 in the menu's own font.
+GI_SET, GI_TEXT, GI_SCREEN = 0xA9, 'GAME INFORMATION', 5
+GI_FONT_FRAMES = {0: 'BOSS CHARACTER POSTCARD', 1: 'OFFICIAL ILLUSTRATIONS', 4: 'ANIMATION', 12: 'OPENING',
+                  14: 'A MYSTERIOUS ROBOT'}          # frames of set 0xA9 whose text is known: the font's tiles and step
+GI_YTAB, GI_NAMES = 0x002966DA, 0x0029B2E4    # Saturn: the head cursor's y per row (group 0), the movie-name pointers
+JP_GI_FILE, JP_GI_TAIL = 'MOVIE/ROCKBC.STR', 150   # sectors kept after the last video sector (the file ends in ~12 s of
+                                                   # empty slots the player never reaches: it stops at its last frame)
+
+def gi_set_frames(c5, c6, st=GI_SET):
+    """{frame: [(tile, byte 1, x, y)]} of a sprite set in converted SLABO chunks 5 / 6."""
+    fo = struct.unpack_from('<I', c6, 4 * st)[0]; s8 = lambda v: v - 256 if v > 127 else v
+    first = struct.unpack_from('<HH', c5, fo)[1]; out = {}
+    for f in range(first // 4):
+        cnt, po = struct.unpack_from('<HH', c5, fo + 4 * f)
+        out[f] = [(c5[fo + po + 4 * k] | (c5[fo + po + 4 * k + 1] & 3) << 8, c5[fo + po + 4 * k + 1],
+                   s8(c5[fo + po + 4 * k + 2]), s8(c5[fo + po + 4 * k + 3])) for k in range(cnt)]
+    return out
+
+@_memo
+def gi_label():
+    """(new frame number, pieces of GAME INFORMATION): the menu font's letters and step read from frames of set 0xA9
+    whose text is known (every letter one piece, a fixed step, a space one step more), the line starting where theirs do."""
+    fr = gi_set_frames(*m7b_slabo_base()); tiles, steps, x0, y0 = {}, set(), set(), set()
+    for f, text in GI_FONT_FRAMES.items():
+        pcs = sorted(fr[f], key=lambda p: p[2]); letters = [c for c in text if c != ' ']
+        assert len(pcs) == len(letters) and all(p[1] == 0 for p in pcs), hex(f)
+        x0.add(pcs[0][2]); y0.update(p[3] for p in pcs)
+        for c, p in zip(letters, pcs): tiles.setdefault(c, set()).add(p[0])
+        k, gap = 0, False
+        for c in text:
+            if c == ' ': gap = True; continue
+            if k: steps.add((gap, pcs[k][2] - pcs[k - 1][2]))
+            gap = False; k += 1
+    st = {d for g, d in steps if not g}; sp = {d for g, d in steps if g}
+    assert len(x0) == len(y0) == len(st) == len(sp) == 1 and all(len(v) == 1 for v in tiles.values())
+    (x, ), (y, ), (step, ), (space, ) = x0, y0, st, sp; out = []
+    for c in GI_TEXT:
+        if c == ' ': x += space - step; continue
+        out.append((next(iter(tiles[c])), 0, x, y)); x += step
+    return len(fr), out
+
+def gi_slabo(c5, c6):
+    """The converted SLABO's set 0xA9 with the GAME INFORMATION frame: its frame table rebuilt at the end of chunk 5
+    (chunk 6 points at it), every frame's pieces copied after it, the new frame last."""
+    fr = gi_set_frames(c5, c6); f, pcs = gi_label()
+    assert len(fr) == f; fr[f] = pcs; n = f + 1
+    while len(c5) % 4: c5.append(0)
+    nfo = len(c5); tab = bytearray(4 * n); body = bytearray()
+    for k in range(n):
+        struct.pack_into('<HH', tab, 4 * k, len(fr[k]), 4 * n + len(body))
+        body += b''.join(bytes([t & 0xFF, b1, x & 0xFF, y & 0xFF]) for t, b1, x, y in fr[k])
+    assert 4 * n + len(body) < 0x10000
+    c5 += tab + body
+    struct.pack_into('<I', c6, 4 * GI_SET, nfo)
+
+def gi_anim():
+    """(set 0xA9's animation-0 slot, steps): the EXE's animation 0 (one step per frame, the last flagged 0x8000) with a
+    step for the GAME INFORMATION frame after it."""
+    ps = Psx(); f, _ = gi_label(); slot = ps.exe.u32(0x8014FF74 + 4 * GI_SET); a0 = ps.exe.u32(slot); steps = []
+    while True:
+        w = ps.exe.u32(a0 + 4 * len(steps)); steps.append(w)
+        if w & 0x8000: break
+    assert [w & 0x7FFF for w in steps] == list(range(f)), 'set 0xA9 animation 0'
+    return slot, steps[:-1] + [steps[-1] & ~0x8000, steps[-1] & ~0x7FFF | f]
+
+def gi_ink(*frames):
+    """[(top, bottom)] per frame of set 0xA9: the first and last pixel rows of its pieces, relative to the frame's y
+    (the converted SLABO.PAC with the PSX prompt and the GAME INFORMATION label)."""
+    pk = {t: b for t, o, b in unpac_bytes(m7b_slabo_pac())}; fr = gi_set_frames(pk[5], pk[6]); out = []
+    for f in frames:
+        rs = {y + r for t, b1, x, y in fr[f] for r in range(16)
+              if any(psx_tile(pk[0x101], t)[8 * r:8 * r + 8])}
+        out.append((min(rs), max(rs)))
+    return out
+
+def gi_screen(sat=None):
+    """(list bytes, row y values): ANIMATION's spawn list (screen 5) with GAME INFORMATION: the rows keep their step,
+    GAME INFORMATION (a copy of the last movie's record with the new frame and row number 5) takes EXIT's place and
+    EXIT (row 6) one step lower; the PRESS START line (the only record below EXIT) is placed so that the blank lines
+    between EXIT's letters and its own equal those between GAME INFORMATION's and EXIT's. Records as m7b_data_bytes
+    converts them (x / y little-endian)."""
+    sat = sat or Sat(); recs = [r for p, r in m7b_spawn_lists(sat)[GI_SCREEN]]
+    rows = [k for k, r in enumerate(recs) if r[0] == 3 and r[3] < 6]
+    assert [recs[k][3] for k in rows] == list(range(6)), 'ANIMATION rows'
+    ys = [struct.unpack('>h', recs[k][6:8])[0] for k in rows]
+    step = ys[1] - ys[0]
+    assert list(sat.raw(GI_YTAB, 6)) == ys and ys == [ys[0] + step * k for k in range(6)], 'ANIMATION row y'
+    ny = [ys[0] + step * k for k in range(7)]
+    f, _ = gi_label()
+    low = [r for r in recs if r[0] != 0xFF and struct.unpack('>h', r[6:8])[0] > ys[5]]
+    exit_f = recs[rows[5]][1]
+    assert len(low) == 1 and low[0][1] == M7B_PROMPT_FRAME, 'ANIMATION: records below EXIT'
+    (gt, gb), (et, eb), (pt, pb) = gi_ink(f, exit_f, M7B_PROMPT_FRAME)
+    gap = ny[6] + et - (ny[5] + gb) - 1                # blank lines between GAME INFORMATION and EXIT
+    py = ny[6] + eb + 1 + gap - pt                     # the prompt's y: the same blank lines below EXIT
+    assert gap > 0 and py + pb < 240 - 4, 'ANIMATION: bottom edge'
+
+    out = []
+    for k, r in enumerate(recs):
+        r = bytearray(r)
+        if k in rows:
+            row = r[3] + (r[3] == 5)
+            r[3] = row; r[6:8] = struct.pack('>h', ny[row])
+        elif r[0] != 0xFF and struct.unpack('>h', r[6:8])[0] > ys[5]:
+            r[6:8] = struct.pack('>h', py)
+        if r[0] != 0xFF: r[4:6], r[6:8] = r[4:6][::-1], r[6:8][::-1]
+        out.append(bytes(r))
+        if k == rows[4]:
+            g = bytearray(r); g[1] = f; g[3] = 5; g[6:8] = struct.pack('<h', ny[5]); out.append(bytes(g))
+    return b''.join(out), ny
+
+def m7g_patch_anim(csrc, port):
+    """The lifted ANIMATION screen (0x27AFFA in bonus_menu), the spawner and the head cursor (bonus_p4_41) read the
+    values GAME INFORMATION changes through the glue's gi_* functions: the last cursor value (the Saturn's 5 = EXIT,
+    three times), the spawn-list pointers, the head's y table and the movie names."""
+    at = lambda v: next(off + v - lo for lo, hi, off in port.regions if lo <= v < hi)
+    def sub(name, start, end, reps):
+        s = csrc.index(name); a = csrc.index(start, s); b = csrc.index(end, a); body = csrc[a:b]
+        for old, new, n in reps:
+            assert body.count(old) == n, (name, old); body = body.replace(old, new)
+        return csrc[:a] + body + csrc[b:]
+    csrc = sub('void bonus_menu(', 'L_27affa:', 'L_27b0ec:',
+               [('T = r0 == 0x5;', 'T = r0 == gi_last();', 2), ('r0 = 0x5;\n', 'r0 = gi_last();\n', 1),
+                ('r0 = ((u32)sat_data + %#x);' % at(GI_NAMES), 'r0 = gi_names();', 1)])
+    csrc = sub('void bonus_spawn(', 'L_2761dc:', 'goto RET;', [('r0 = ((u32)sat_ptrs + 0x0);', 'r0 = gi_ptrs(r11);', 1)])
+    csrc = sub('void bonus_p4_41(', 'L_275fc4:', 'goto RET;', [('r2 = ((u32)sat_data + %#x);' % at(GI_YTAB), 'r2 = gi_ytab();', 1)])
+    return csrc
+
+def gi_glue(glue, port):
+    """M7B_GLUE_C's GAME INFORMATION placeholders and its generated data (gi_list, gi_y, gi_anim)."""
+    at = lambda v: next(off + v - lo for lo, hi, off in port.regions if lo <= v < hi)
+    slot, steps = gi_anim(); lst, ny = gi_screen()
+    for k, v in dict(GI_FE_=f'{PSX_FILETAB + 12 * PSX_MOVIE_FIRST:#x}', GI_YOFF_=f'{at(GI_YTAB):#x}',
+                     GI_NOFF_=f'{at(GI_NAMES):#x}', GI_ANIM_PTR_=f'{slot:#x}').items():
+        assert k in glue; glue = glue.replace(k, v)
+    glue += ('\nu8 gi_list[%d] __attribute__((aligned(4), section(".data"))) = {' % len(lst)) + ', '.join(f'{b:#04x}' for b in lst) + '};\n'
+    glue += ('u8 gi_y[%d] __attribute__((section(".data"))) = {' % len(ny)) + ', '.join(map(str, ny)) + '};\n'
+    glue += ('u32 gi_anim[%d] __attribute__((section(".data"))) = {' % len(steps)) + ', '.join(f'{w:#x}' for w in steps) + '};\n'
+    return glue
+
+@_memo
+def jp_gi_extent(jp):
+    """(JP extent, sectors kept) of ROCKBC.STR: up to its last video sector (STR header 0x0160 / 0x8001) + JP_GI_TAIL."""
+    rl, ro, ext, size = RawTrack(jp).iso_record(JP_GI_FILE); n = size // 2048; last = None
+    with open(jp, 'rb') as f:
+        for k in range(n):
+            f.seek((ext + k) * 2352 + 24); h = f.read(4)
+            if h == b'\x60\x01\x01\x80': last = k
+    assert last is not None and last + 1 + JP_GI_TAIL <= n, 'ROCKBC.STR'
+    return ext, last + 1 + JP_GI_TAIL
+
+def jp_gi_sectors(jp):
+    """Sectors GAME INFORMATION's advert takes on the disc."""
+    return jp_gi_extent(jp)[1]
+
+def jp_gi_words(disc, jp, lba):
+    """The bonus overlay's gi_ent for the advert placed at `lba`: LBA, size in the file table's 2336-byte units (as
+    the US movie entries), the movie-table row (entry 3, flag 1, the JP disc's stop frame for ROCKBC)."""
+    ext, n = jp_gi_extent(jp); jw = _jp_exe_words(jp)
+    us = disc.exe_words(PSX_FILETAB + 12 * PSX_MOVIE_FIRST, 2)
+    unit = us[1] // (disc.iso_record('MOVIE/ROCK8_0.STR')[3] // 2048)
+    jf = [k for k in range(16) if jw(JP_FILETAB + 12 * k, 1)[0] == ext]; assert len(jf) == 1, 'JP file table: ROCKBC'
+    row = [w for w in jw(JP_MOVIE_TABLE, PSX_MOVIE_N + 1) if w & 0xFF == jf[0]]
+    assert len(row) == 1 and row[0] >> 8 & 0xFF == 1, 'JP movie table: ROCKBC'
+    return [lba, unit * n, row[0] & 0xFFFF0000 | 1 << 8 | PSX_MOVIE_FIRST]
 
 def build_m7b_bonus(workdir=None, pairs=None):
     """Bonus overlay (linked at M7_BONUS_BASE, entry bonus_main): glue + lifted menu, then marker and one virtual file
@@ -10999,6 +11225,7 @@ def build_m7b_bonus(workdir=None, pairs=None):
     csrc, port = m7b_lift(pairs)
     nst = len(m8s_names(pairs)['entries'])
     csrc = m8s_patch_st(csrc, nst - 1)                 # the sound test's last entry
+    csrc = m7g_patch_anim(csrc, port)                 # GAME INFORMATION on the ANIMATION screen
     nletter = len(m7d_letter()[0])
     syms = dict(helper_symbols(), **M7B_GLUE_SYMS, **{f'h_{k:08x}': v for k, v in M7B_FRONTEND_HELPERS.items()})
     for k in M7B_CUSTOM: syms.pop(f'h_{k:08x}', None)  # defined in the glue
@@ -11025,7 +11252,7 @@ def build_m7b_bonus(workdir=None, pairs=None):
     assert M7_BONUS_BASE + music_off == mvf and M7_BONUS_BASE >= M7E_MUSIC_VF + 48
     return bytes(out), dict(slabo_vf=vf, slabo_vf_off=vf_off, ill_vf=vf + 1, ill_vf_off=vf_off + 12, bonus_size=len(out),
                             letter_vf=vf + 1 + M7C_ILL_COUNT, letter_vf_off=vf_off + 12 * (1 + M7C_ILL_COUNT), letter_files=nletter,
-                            music_vf_off=music_off, st_off=st_off, st_entries=nst,
+                            music_vf_off=music_off, st_off=st_off, st_entries=nst, gi_off=sy['gi_ent'] - M7_BONUS_BASE,
                             csrc=os.path.join(wd, 'm7b_bonus.c'), bonus_menu=sy['bonus_menu'], bonus_ill=sy['bonus_ill'],
                             sat_data=sy['sat_data'], bonus_ram=sy['bonus_ram'])
 
@@ -11407,8 +11634,8 @@ def release_main(argv=None):
     dd = os.environ.get('MM8_DISCS', 'discs')
     ap.add_argument('--psx', default=os.path.join(dd, 'psx'), help='US PlayStation disc: its .cue or a folder holding it (default: discs/psx)')
     ap.add_argument('--sat', default=os.path.join(dd, 'sat'), help='US Saturn disc: its .cue or a folder holding it (default: discs/sat)')
-    ap.add_argument('--jp', default=os.path.join(dd, 'jp'), help='Japanese PlayStation disc (optional, for the Japanese version): its .cue or a folder holding it (default: discs/jp)')
-    ap.add_argument('--jp-sat', default=os.path.join(dd, 'jpsat'), help="Japanese Saturn disc (optional, with the Japanese PlayStation disc: Wood Man's and Cut Man's Japanese lines): its .cue or a folder holding it (default: discs/jpsat)")
+    ap.add_argument('--jp', default=os.path.join(dd, 'psxjp'), help='Japanese PlayStation disc (optional, for the Japanese version): its .cue or a folder holding it (default: discs/psxjp)')
+    ap.add_argument('--jp-sat', default=os.path.join(dd, 'satjp'), help="Japanese Saturn disc (optional, with the Japanese PlayStation disc: Wood Man's and Cut Man's Japanese lines): its .cue or a folder holding it (default: discs/satjp)")
     ap.add_argument('--out', default=os.environ.get('MM8_OUTPUT', 'output'), help='folder for the finished bin/cue (default: ./output)')
     ap.add_argument('--keep-work', action='store_true', help='keep the extracted disc files in $MM8_WORK')
     a = ap.parse_args(argv)
