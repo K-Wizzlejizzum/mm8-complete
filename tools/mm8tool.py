@@ -7571,8 +7571,8 @@ BOOT_BOX_DRAW_H = 130                  # the selection box as drawn: its ends an
                                        # both, as wide as the two together (x 12-306, y 172-215, 5 px under them, three
                                        # lines tall)
 BOOT_HELP = dict(margin=2, w=277, line=8, rows=3, pal=('STAGE00', 9, 13), side=2,
-                 text=(('VERSION HELP TEXT TO COME.',),             # placeholders (the wording comes later)
-                       ('SUBTITLES HELP TEXT TO COME.',),
+                 text=(('CHOOSE THE ENGLISH OR JAPANESE', 'VERSIONS OF THE LOGOS, NAMES, AND', 'AUDIO. TEXT IS ALWAYS ENGLISH.'),
+                       ('ADDS SUBTITLES TO THE MOVIES.', 'ON: DIALOGUE ONLY.', 'CC: DIALOGUE, SPEAKERS AND SOUNDS.'),
                        ('GLOBAL SETTING FOR MUSIC.', 'CAN BE OVERRIDDEN PER STAGE.'),
                        ('CHOOSE BETWEEN CONSOLE-SPECIFIC', 'ENEMY COUNT AND PLACEMENTS.', 'CUT + WOOD MAN ARE PRESENT IN BOTH.')))
                                        # each row's help text in the game's dialogue font (COMNCHAR.PAC chunk 0x101 page 2,
@@ -7585,6 +7585,9 @@ BOOT_HELP = dict(margin=2, w=277, line=8, rows=3, pal=('STAGE00', 9, 13), side=2
                                        # on its white bubble) is dark, for light text on black
 BOOT_HELP_CELLS = ('ABCDEFGHIJKLMNOPQRSTUVWXYZ\0\0\0?!,abcdefghijklmnopqrstuvwxyz\0+- .\0'
                    "01234'" + '\0' * 26)       # the font's first three rows (symbols not used here: NUL placeholders)
+BOOT_HELP_DERIVED = {':': ('.', -4, 1)}  # cells the font lacks, made from one of its cells: the cell with a copy of
+                                       # itself moved (dy, dx) on top (a colon = the period's dot, a second dot 4 rows up
+                                       # and 1 px right, leaning with the italic capitals)
 BOOT_FRAME = dict(sprite=('SELECT', 11, 30, 12), cols=(18, 20, 18), rows=(16, 20, 16), at=(11, 171), size=(297, 46),
                   fill=(8, 8))         # both boxes' frame: the stage select's blue portrait frame (SELECT.PAC sprite set 11
                                        # frame 30, palette add 12), its corners and end clamps kept (cols / rows: kept
@@ -9005,7 +9008,14 @@ def boot_data(jp=None):
         for l_, line in enumerate(lines):
             ln = np.zeros((hl, 8 * len(line)), np.uint8)
             for k, c in enumerate(line):
-                n = BOOT_HELP_CELLS.index(c); ln[:, 8 * k:8 * k + 8] = tf[8 * (n // 32):8 * (n // 32) + 8, 8 * (n % 32):8 * (n % 32) + 8]
+                b_c, ddy, ddx = BOOT_HELP_DERIVED.get(c, (c, 0, 0))
+                n = BOOT_HELP_CELLS.index(b_c); hcell = tf[8 * (n // 32):8 * (n // 32) + 8, 8 * (n % 32):8 * (n % 32) + 8].copy()
+                if ddy or ddx:
+                    hsh = np.zeros_like(hcell)
+                    hsh[max(0, ddy):8 + min(0, ddy), max(0, ddx):8 + min(0, ddx)] = hcell[max(0, -ddy):8 - max(0, ddy), max(0, -ddx):8 - max(0, ddx)]
+                    assert not (hcell.astype(bool) & hsh.astype(bool)).any(), ('derived cell overlaps', c)
+                    hcell = hcell | hsh
+                ln[:, 8 * k:8 * k + 8] = hcell
             cols = np.nonzero(ln.any(0))[0]; ln = ln[:, cols.min():cols.max() + 1]; lw = ln.shape[1]
             assert lw + 1 <= BOOT_HELP['w'], ('help line too long', line)
             x = (BOOT_HELP['w'] - lw) // 2; y = (r_ * BOOT_HELP['rows'] + l_) * hl + dy
