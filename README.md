@@ -23,8 +23,8 @@ A fan project that turns **Mega Man 8 (USA, PlayStation, SLUS-00453)** into the 
 ### Post-Release (Japanese Content Added)
 
 14. Add the Battle & Chase and Super Adventure Rockman adverts that were present in the Japanese PSX version - **100% Complete**
-15. Assess feasibility to choose between Japanese intro, logo, and audio (with subtitles) and English intro, logo, and audio, effectively creating an "Undub" - **Not Started**
-16. Assess feasibility to include a choice between standard subtitles and SDH for the undub - **Not Started**
+15. Assess feasibility to choose between Japanese intro, logo, and audio (with subtitles) and English intro, logo, and audio, effectively creating an "Undub" - **In Progress**
+16. Assess feasibility to include a choice between standard subtitles and SDH for the undub - **In Progress**
 
 ### Post-Release (Quality of Life Changes)
 
