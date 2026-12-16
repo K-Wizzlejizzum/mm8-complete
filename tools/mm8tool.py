@@ -7693,13 +7693,13 @@ def boot_logo(ch, rd, rec):
 @_memo
 def boot_version_pics(jp=None):
     """VERSION's pictures: the title logo of each version (boot_logo, read from the user's discs: the US disc, and the JP
-    disc when given) shrunk to the window's width with the integer Lanczos-3 filter, on black, padded to BOOT_LOGO_H rows
+    disc when given, as the JP title file draws it) shrunk to the window's width with the integer Lanczos-3 filter, on black, padded to BOOT_LOGO_H rows
     (the same for both, whichever discs are given): [(BOOT_LOGO_H, size) 15-bit colors (bit 15 clear)]."""
     import numpy as np
     exe = open(os.path.join(PSX_FILES, 'SLUS_004.53'), 'rb').read()
     srcs = [(pac_chunks('psx', 'LABO'), lambda a, n: exe[0x800 + a - Psx.EXE_BASE:0x800 + a - Psx.EXE_BASE + n], BOOT_LOGO_RECS[0])]
     jpp = boot_jp_parts(jp)
-    if jpp: srcs.append(jpp + (BOOT_LOGO_RECS[1],))
+    if jpp: srcs.append(({t: b for t, o, b in unpac_bytes(jp_labo_pac(jp)[0])}, jpp[1], BOOT_LOGO_RECS[1]))   # the JP title file's logo
     out = []
     for ch, rd, rec in srcs:
         lg, _ = boot_logo(ch, rd, rec); lg = lg.astype(np.int64)
@@ -7736,7 +7736,8 @@ def _front_sets(ch):
 @_memo
 def jp_labo_pac(jp):
     """The title file for the Japanese version (README item 15): the US LABO.PAC with the JP disc's title logo, i.e. the
-    JP sprite set BOOT_SETS['logo'] (its frame table and pieces appended to chunk 5, chunk 6 repointed), the JP logo's
+    JP sprite set BOOT_SETS['logo'] (its frame table and pieces appended to chunk 5, chunk 6 repointed; frame 0, the
+    subtitle, in English: jp_sub_block), the JP logo's
     tiles in chunk 0x102 and the logo palettes that differ (chunk 9; record 4's first frame on the JP palettes moved
     up by one, see below) and the JP small logo of jp_logo_chunks (chunks 0x101, 0x14); everything else (menus, fonts, the
     lab) the US disc's. Checked: no other US sprite set uses a replaced tile or palette. Returns (PAC bytes, info)."""
@@ -7750,12 +7751,14 @@ def jp_labo_pac(jp):
     ft, base, pal, fr, po = J[S]
     assert (base, pal) == U[S][1:3] and len(fr) == len(U[S][3]), 'logo set'
     blk = jc[5][ft:min(o for o in joffs if o > ft)]
-    c5 = us[5] + bytes(-len(us[5]) % 4); c6 = bytearray(us[6]); struct.pack_into('<I', c6, 4 * S, len(c5)); c5 += blk
+    c5 = us[5] + bytes(-len(us[5]) % 4); c6 = bytearray(us[6]); struct.pack_into('<I', c6, 4 * S, len(c5))
     tiles = sorted({t for f in fr for t in f}); P = 0x102; t0 = 8 * 256      # chunk 0x102 = VRAM pages 8-12
     others = {t for s_, v in U.items() if s_ != S for f in v[3] for t in f}
     assert all(t0 <= t < t0 + len(us[P]) // 128 for t in tiles) and not set(tiles) & others, 'logo tiles'
     c102 = bytearray(us[P])
     for t in tiles: c102[128 * (t - t0):128 * (t - t0) + 128] = jc[P][128 * (t - t0):128 * (t - t0) + 128]
+    sub, nsub = jp_sub_block(blk, base, c102, jp_sub_slots(us, jc, others, fr), np.frombuffer(jc[9], '<u2').reshape(-1, 16)[pal])
+    c5 += sub                                                            # frame 0 = the English subtitle
     # Record 4: the US title code lowers its palette add by one when the logo is complete (0x80134C08 / 0x80134C98:
     # 5 -> 4, the stripe); the JP code has no such step (its add stays 4). The record stays the US one, so the stripe
     # ends on the JP palette; record 4's first frame (the step in the record) is drawn with the US add and gets the JP
@@ -7778,7 +7781,130 @@ def jp_labo_pac(jp):
     new = {5: c5, 6: bytes(c6), P: bytes(c102), 9: bytes(c9), 0x101: lg[0x101], 0x14: lg[0x14], 0x12: jpn_text(us[0x12], 'LABO'),
            0x103: jpn_sign(us[0x103])}
     ents = [(t, new.get(t, b)) for t, b in pac_entries(os.path.join(PSX_FILES, 'STDATA', 'LABO.PAC'))]
-    return pac_build(ents), dict(us_add=adds[0], jp_add=adds[1], tiles=len(tiles), pals=chg, set_bytes=len(blk))
+    return pac_build(ents), dict(us_add=adds[0], jp_add=adds[1], tiles=len(tiles), pals=chg, set_bytes=len(sub), sub_tiles=nsub)
+
+# The JP title logo's subtitle in English: with JAPANESE the title shows ROCKMAN 8 with METAL HEROES under it in place of
+# the katakana line (title record 3 = frame 0 of the logo set). The letters are drawn for this tool (JP_SUB_GLYPHS: '#'
+# = ink; a row starting with 'x' is repeated to reach the height), slanted, then outlined and shadowed in the subtitle's
+# own palette (palette indices, checked against its colors at build time). Stroke weights as the katakana's
+# (measured by its fill runs): horizontal strokes 4 px tall, vertical ones 2 px wide; its lean (the box ロ's sides:
+# 1 px per 4.5-4.8 rows) and the 4 px between letters (ー to ロ to ー).
+JP_SUB = dict(text='METAL HEROES', h=18, size=17, gap=4, slant=(47, 10), x=-94, y=15, dark=12)   # letter height as
+                                        # drawn, letter height on screen (every size scaled by size / h at 8x: strokes, widths,
+                                        # gaps), px between letters, 1 px right per slant[0] / slant[1] rows (on screen), the
+                                        # picture's top-left relative to the title record (left edge at screen x 66),
+                                        # the rows (from the outline's top) whose shadow is dark (as the
+                                        # katakana: dark over its top three fifths, light below)
+JP_SUB_INK = dict(fill=1, bottom=2, left=3, edge=5, outline=10, shadow1=7, shadow2=6)   # palette indices of the logo
+                                        # palette: white, three grays from light to dark (the edges by coverage),
+                                        # outline, shadow (shadow1: its upper rows, shadow2: the rows below)
+JP_SUB_AA = 8                           # the letters are drawn at 8x and shrunk (coverage 0-64 per pixel)
+JP_SUB_COVER = (26, 36, 46, 58)         # coverage from which a pixel is ink (darkest gray), mid gray, light gray, white
+                                        # (ink from 26 / 64: rows 9 px wide in the 9-px letters, as the box ロ's)
+JP_SUB_GLYPHS = {
+    'M': ['##......##', '###....###', '####..####', '##########', 'x##..##..##'],
+    'E': ['#########', '#########', '#########', '#########', 'x##.......', '########.', '########.', '########.',
+          '########.', 'x##.......', '#########', '#########', '#########', '#########'],
+    'T': ['#########', '#########', '#########', '#########', 'x...##....'],
+    'A': ['...###...', '.#######.', '#########', '#########', 'x##.....##', '#########', '#########', '#########',
+          '#########', 'x##.....##'],
+    'L': ['x##.......', '#########', '#########', '#########', '#########'],
+    'H': ['x##.....##', '#########', '#########', '#########', '#########', 'x##.....##'],
+    'R': ['########.', '#########', '#########', '#########', 'x##.....##', '#########', '#########', '#########',
+          '########.', '##.####..', '##.####..',
+          '##..####.', '##..####.', '##...####', '##...####'],
+    'O': ['.#######.', '#########', '#########', '#########', 'x##.....##', '#########', '#########', '#########',
+          '.#######.'],
+    'S': ['.########', '#########', '#########', '#########', 'x##.......', '########.', '#########', '#########',
+          '.########', 'x.......##', '#########', '#########', '#########', '########.'],
+    ' ': ['x.'],
+}
+
+def jp_sub_picture():
+    """The English subtitle as palette indices (numpy array, 0 = transparent), drawn from JP_SUB_GLYPHS: the letters
+    at JP_SUB_AA times the resolution, slanted row by row there (so the lean steps by fractions of a pixel), then shrunk
+    back; each pixel's ink coverage picks white or one of the palette's grays (smooth edges, as the katakana's grays
+    do), then the outline, the shadow and the closed-off gaps. Integer arithmetic only."""
+    import numpy as np
+    H, (sn, sd), S = JP_SUB['h'], JP_SUB['slant'], JP_SUB_AA; gs = []
+    for c in JP_SUB['text']:
+        rows = JP_SUB_GLYPHS[c]; fixed = [r for r in rows if r[0] != 'x']; xs = [i for i, r in enumerate(rows) if r[0] == 'x']
+        extra = H - len(fixed); out = []
+        for i, r in enumerate(rows):
+            if r[0] == 'x': k = xs.index(i); out += [r[1:]] * (extra // len(xs) + (k < extra % len(xs)))
+            else: out.append(r)
+        assert len(out) == H, 'subtitle glyph height'
+        gs.append(np.array([[ch == '#' for ch in r] for r in out]))
+    W = sum(g.shape[1] for g in gs) + JP_SUB['gap'] * (len(gs) - 1)
+    m = np.zeros((H, W), bool); x = 0
+    for g in gs: m[:, x:x + g.shape[1]] |= g; x += g.shape[1] + JP_SUB['gap']
+    big0 = np.kron(m, np.ones((S, S), bool)); H0, H = H, JP_SUB['size']   # scaled to H rows by nearest sub-pixel
+    Wp = (W * S * H + H0 // 2) // H0; ri = [min((2 * i + 1) * H0 // (2 * H), H0 * S - 1) for i in range(H * S)]
+    ci = [min((2 * j + 1) * H0 // (2 * H), W * S - 1) for j in range(Wp)]; W = -(-Wp // S)
+    big = np.zeros((H * S, W * S), bool); big[:, :Wp] = big0[ri][:, ci]; Wb = W * S + (H * S * sd) // sn + S
+    Wb += -Wb % S; sl = np.zeros((H * S, Wb), bool)
+    for r in range(H * S):
+        d = ((H * S - 1 - r) * sd * 2 + sn) // (2 * sn)          # 1 px right per sn / sd rows, rounded
+        sl[r, d:d + W * S] = big[r]
+    cov = sl.reshape(H, S, Wb // S, S).sum((1, 3))                 # ink sub-pixels per pixel, 0 .. S * S
+    cov = np.pad(cov, ((1, 5), (1, 5)))
+    I = JP_SUB_INK; t = JP_SUB_COVER; fill = cov >= t[0]
+    def grow(a):
+        o = a.copy()
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1): o |= np.roll(np.roll(a, dy, 0), dx, 1)
+        return o
+    ol = grow(fill); pic = np.zeros(cov.shape, np.uint8)
+    sh = lambda a, d: np.roll(np.roll(a, d, 0), d, 1)
+    shade = (sh(ol, 1) | sh(ol, 2)) & ~ol                      # one shadow block, 2 px down-right (as the katakana's)
+    # pockets the outlines close off between letters (not reachable from the picture's edge past the outline) are
+    # filled with the shadow, so no stray background bits sit between letters
+    out = np.zeros(ol.shape, bool); out[0, :] = out[-1, :] = True; out[:, 0] = out[:, -1] = True; out &= ~ol
+    while True:
+        grown = out | ((np.roll(out, 1, 0) | np.roll(out, -1, 0) | np.roll(out, 1, 1) | np.roll(out, -1, 1)) & ~ol)
+        if (grown == out).all(): break
+        out = grown
+    shade |= ~out & ~ol; dark = shade.copy(); dark[(JP_SUB['dark'] * H + H0 // 2) // H0:] = False   # dark in the upper rows, light below
+    pic[shade] = I['shadow2']; pic[dark] = I['shadow1']; pic[ol] = I['outline']
+    pic[fill] = I['edge']; pic[cov >= t[1]] = I['left']; pic[cov >= t[2]] = I['bottom']; pic[cov >= t[3]] = I['fill']
+    ys, xs_ = np.nonzero(pic); return pic[:ys.max() + 1, :xs_.max() + 1]
+
+def jp_sub_slots(us, jc, others, logo):
+    """Tile numbers for the English subtitle: the katakana subtitle's own tiles (frame 0 of the logo set, used by no
+    other frame), then the last tiles of their VRAM page that are blank on both discs and used by no sprite set."""
+    old = sorted(set(logo[0])); P, t0 = 0x102, 8 * 256
+    assert not set(old) & {t for f in logo[1:] for t in f} and len({t // 256 for t in old}) == 1, 'subtitle tiles'
+    used = set(others) | {t for f in logo for t in f}; pg = old[0] // 256
+    free = [t for t in range(pg * 256 + 255, pg * 256 - 1, -1) if t not in used
+            and not any(psx_tile(us[P], t - t0)) and not any(psx_tile(jc[P], t - t0))]
+    return old + free
+
+def jp_sub_block(blk, base, c102, slots, pal):
+    """The logo set's frame block (`blk`: its frame table, then the pieces) with frame 0 = the English subtitle: its
+    pieces first (right after the table, as the frame count is read from frame 0's offset), the other frames' pieces
+    after them unchanged; the subtitle's tiles are written into chunk 0x102 (`c102`, a bytearray) at `slots`.
+    `pal` = the logo palette's 16 colors (15-bit), checked against JP_SUB_INK."""
+    import numpy as np
+    I = JP_SUB_INK; lum = lambda v: (v & 31) * 3 + (v >> 5 & 31) * 6 + (v >> 10 & 31)
+    ink = [int(pal[i]) for i in range(16)]
+    assert all(ink[i] for i in I.values()) and lum(ink[I['fill']]) == max(lum(v) for v in ink), 'subtitle fill color'
+    assert lum(ink[I['outline']]) < min(lum(ink[I['shadow1']]), lum(ink[I['shadow2']]), lum(ink[I['left']]), lum(ink[I['bottom']]), lum(ink[I['edge']])), 'subtitle outline color'
+    assert lum(ink[I['fill']]) > lum(ink[I['bottom']]) > lum(ink[I['left']]) > lum(ink[I['edge']]), 'subtitle grays'
+    pic = jp_sub_picture(); h, w = pic.shape; pieces = []; k = 0
+    for r in range(0, h, 16):
+        for c in range(0, w, 16):
+            cell = np.zeros((16, 16), np.uint8); part = pic[r:r + 16, c:c + 16]; cell[:part.shape[0], :part.shape[1]] = part
+            if not cell.any(): continue
+            t = slots[k]; k += 1; tl = t - base; x, y = JP_SUB['x'] + c, JP_SUB['y'] + r
+            assert 0 <= tl < 1024 and -128 <= x < 128 and -128 <= y < 128, 'subtitle piece'
+            px = [int(v) for v in cell.ravel()]
+            psx_put_tile(c102, t - 8 * 256, bytes(px[i] | px[i + 1] << 4 for i in range(0, 256, 2)))
+            pieces.append(struct.pack('<2Bbb', tl & 0xFF, tl >> 8, x, y))
+    nf = struct.unpack_from('<2H', blk, 0)[1] // 4
+    ents = [struct.unpack_from('<2H', blk, 4 * f) for f in range(nf)]
+    data = bytearray(b''.join(pieces)); tab = [(len(pieces), 4 * nf)]
+    for n_, off in ents[1:]: tab.append((n_, 4 * nf + len(data))); data += blk[off:off + 4 * n_]
+    return b''.join(struct.pack('<2H', *e) for e in tab) + bytes(data), k
 
 JP_LOGO_PACS = ('PDEMO00', 'PDEMO01', 'PDEMO02', 'PDEMO03', 'PDEMO04', 'GETDEMO')   # + every STAGE*.PAC: the small logo
 JP_LOGO_FILES = ('LABO', 'COMNCHAR', 'GETDEMO')   # carry the common set's frames (0x13) and palettes (0x14); switched
