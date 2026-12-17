@@ -20,7 +20,9 @@ arena, placements) + Cut Man and the P5 0x34 alarm lifted to C in the STAGE09 ov
 sound guard; the title menu with BONUS MODE as its 4th item and the Saturn bonus menu lifted to C with every
 sub-screen; the Saturn placement list in every stage PAC + the Saturn bat (P2 0x22) lifted to C in the STAGE05
 overlay; the credits hint; the boss-intro name in the Saturn's colors and letters; the HUD head icon and lives digit at the
-Saturn's positions; the Saturn's Tengu Man stage song converted to a second bank for music 5. check_build then re-checks the image (sectors, EDC/ECC, music entries, DEMO/bonus/SLABO, SELECT.PAC, HUD list).
+Saturn's positions; the Saturn's Tengu Man stage song converted to a second bank for music 5; with both JP discs the
+Japanese version (JP sound set, movies, ending, names, logos), GAME INFORMATION and the movie subtitles; ZNULL.DAT's
+track left off. check_build then re-checks the image (sectors, EDC/ECC, music entries, DEMO/bonus/SLABO, SELECT.PAC, HUD list).
 """
 import os, sys, re, struct, hashlib, argparse, collections, functools
 
@@ -74,7 +76,7 @@ def extract_iso(iso_path, outdir):
     import pycdlib
     iso = pycdlib.PyCdlib(); iso.open(iso_path)
     n = 0
-    for root, dirs, files in iso.walk(iso_path='/'):
+    for root, _, files in iso.walk(iso_path='/'):
         for fn in files:
             p = root.rstrip('/') + '/' + fn
             out = os.path.join(outdir, p.split(';')[0].lstrip('/'))
@@ -806,7 +808,7 @@ def patch_m2a(disc):
     assert len(pac) == sz, f'restored STAGE08.PAC is {len(pac):#x} bytes, slot is {sz:#x}'
     disc.write(ext, 0, pac)
     patch_wood_door_lists(disc, info['door_blocks'])
-    ext_b, sz_b, chunks_b = pac_locate(disc, 'STDATA/STAGE08B.PAC')
+    ext_b, _, chunks_b = pac_locate(disc, 'STDATA/STAGE08B.PAC')
     t, off, s = next(c for c in chunks_b if c[0] == 0xA)
     disc.write(ext_b, off, m2a_placements(disc.read(ext_b, s, off)))
     info.update(pac_lba=ext, pac_size=sz, pac08b_lba=ext_b)
@@ -1802,7 +1804,7 @@ def m4_bolt38():
 def m4_records():
     """Return the Saturn stage 9 placement records to port."""
     return [place_rec('sat', 'STAGE09', i) for i in M4_SAT_IDX]
-PSX_STAGE09_FILE, PSX_STAGE09_ENTRY = 18, None
+PSX_STAGE09_FILE = 18
 PSX_STAGE09_PAC_FILE = 131
 M4_MAGIC = b'MM8R-M4\0'
 PSX_P5_LUI = {'STAGE09': 0x801D8340}       # lui s1,0x8015 / addiu s1,s1,0x39C: the overlay's P5 loop -> EXE table
@@ -3293,7 +3295,7 @@ def build_image(src_bin, out_bin, workdir=None, extra_patches=(), saturn_music=N
     pbgm46, binfo = build_boss_intro_bank('WOOD1.PAC')
     pbgm47, finfo = build_music_bank('WOOD2.PAC')
     sat46, s46 = build_appear_bank('WOOD1.PAC', pbgm46)          # music 0x46 with Saturn music (placed after the others)
-    sat48, s48 = build_appear_bank('CUT1.PAC', build_boss_intro_bank('CUT1.PAC')[0])
+    sat48, _ = build_appear_bank('CUT1.PAC', build_boss_intro_bank('CUT1.PAC')[0])
     bgm = bgm_sel_blob(workdir)
     new, info = build_m2_overlay(disc.read(*PSX_STAGE08_ENTRY[:2]), workdir, BGM_VF_N)
     assert Psx.OVL_BASE + info['vf_off'] == M7E_MUSIC_VF and len(new) == info['vf_off'] + 12 * BGM_VF_N
@@ -3400,14 +3402,13 @@ def _check_build_sectors(new_bin, orig_bin):
     o = open(orig_bin, 'rb').read(); n = open(new_bin, 'rb').read(); S = 2352
     last = len(o) // S - 1; ins = (len(n) - len(o)) // S; assert ins > PSX_EXTEND_SECTORS and ins % 1024 == 0
     assert len(n) == len(o) + ins * S
-    bcd = lambda v: (v // 10) << 4 | v % 10
     changed = 0; to_fix = []; form2 = []
     for k in range(len(n) // S):
         sec = n[k * S:(k + 1) * S]; m = k + 150
         src = o[k * S:(k + 1) * S] if k < last else (None if k < last + ins else o[(k - ins) * S:(k - ins + 1) * S])
         if k < last and sec == src: continue
         changed += 1
-        assert sec[:12] == b'\x00' + b'\xff' * 10 + b'\x00' and sec[12:16] == bytes([bcd(m // 4500), bcd(m // 75 % 60), bcd(m % 75), 2]), k
+        assert sec[:12] == b'\x00' + b'\xff' * 10 + b'\x00' and sec[12:16] == bytes([_bcd(m // 4500), _bcd(m // 75 % 60), _bcd(m % 75), 2]), k
         if src is not None and k >= last:
             assert sec[16:] == src[16:], k              # track 1's last sector (ripper-quirk ECC): moved unchanged
             continue
@@ -3451,7 +3452,8 @@ def _check_build_layout(S, disc, ins, n, orig_bin, out):
     """check_build: the full-disc layout (track 2 after the new track 1 and its pregap; entry 138, the ISO extents and
     the PVD size moved by the inserted sectors). Returns (od,), the original disc."""
     # full-disc layout: with separate track files track 2 (END1.DA) starts after the new track 1 plus its
-    # 150-sector pregap; entry 138, both ISO extents and the PVD size moved by the inserted sectors
+    # 150-sector pregap; entry 138, END1.DA's ISO extent and the PVD size moved by the inserted sectors (ZNULL.DAT's
+    # record is cleared: drop_znull)
     od = RawDisc(orig_bin); pv = lambda d: struct.unpack('<I', d.read(16, 84)[80:84])[0]
     lba138 = disc.file_entry(PSX_END1_FILE)[0]
     assert lba138 == len(n) // S + 150 == disc.iso_record('END1.DA')[2] == od.file_entry(PSX_END1_FILE)[0] + ins, 'END1.DA position'
@@ -3468,7 +3470,7 @@ def _check_build_layout(S, disc, ins, n, orig_bin, out):
         assert new_pac[off:off + cn] == m8p_chunk(st), st
         assert m5_bolt19() not in new_pac[off:off + cn], st
         if st in M8WC_STAGES:                            # (item 8: rebuilt with the caustic backdrop, same size and LBA)
-            old_pac = bytearray(od.read(oe, osz)); ot, ooff, ocn = next(c for c in pac_locate(od, f'STDATA/{st}.PAC')[2] if c[0] == 0xA)
+            old_pac = bytearray(od.read(oe, osz)); _, ooff, ocn = next(c for c in pac_locate(od, f'STDATA/{st}.PAC')[2] if c[0] == 0xA)
             old_pac[ooff:ooff + ocn] = m8p_chunk(st)
             assert (ext, sz) == (oe, osz) and new_pac == m8wc_pac(bytes(old_pac), st)[0], st
         elif st[:7] not in ('STAGE08', 'STAGE09'):        # (STAGE08/09.PAC are rebuilt by M2a / M4a)
@@ -3556,7 +3558,7 @@ def _check_build_patches(demo_tail, disc, od, out, saturn_music, tg, vf, jp=None
     demo = demo[:m7len]
     vl, vs, vt = struct.unpack('<3I', demo[i7['vf_off']:i7['vf_off'] + 12])
     want_demo[i7['vf_off']:i7['vf_off'] + 12] = struct.pack('<3I', vl, vs, vt)
-    bonus = disc.read(vl, vs); so = i7['slabo_vf_off']; sl, ss, stp = struct.unpack('<3I', bonus[so:so + 12])
+    bonus = disc.read(vl, vs); so = i7['slabo_vf_off']; sl, ss, _ = struct.unpack('<3I', bonus[so:so + 12])
     io = i7['ill_vf_off']; ill = [struct.unpack('<3I', bonus[io + 12 * k:io + 12 * k + 12]) for k in range(M7C_ILL_COUNT)]
     lo_ = i7['letter_vf_off']; lfiles = m7d_letter()[0]
     let = [struct.unpack('<3I', bonus[lo_ + 12 * k:lo_ + 12 * k + 12]) for k in range(len(lfiles))]
@@ -3677,11 +3679,12 @@ def _check_jp_sound(disc, jp, saturn_music, row, tab, spu, jp_sat, jvf):
 
 def check_build(orig_bin, new_bin, demo_tail=None, saturn_music=None, jp=None, jp_sat=None):
     """Independent check of a build: every sector that differs from the original (after the track-1 insertion) has a
-    valid MSF header for its position, Mode 2 Form 1 and valid EDC/ECC (inserted sectors included; track 1's moved last
-    sector unchanged apart from its header);
+    valid MSF header for its position, Mode 2 Form 1 (Form 2 only in the JP movies' audio) and valid EDC/ECC (inserted
+    sectors included; track 1's moved last sector unchanged apart from its header);
     the stage overlays' music entries 0x46-0x49 point at files equal to freshly built PBGM46-49. demo_tail(disc,
     want_len, demo) -> info: accepts code appended to DEMO.BIN (none in the release build). saturn_music: the converted
-    Saturn banks the build placed (None = sat_music_banks()). Returns a dict (raises AssertionError on a failure)."""
+    Saturn banks the build placed (None = sat_music_banks()). jp, jp_sat: the JP discs' Track 1s when the build had them
+    (the JP sets and the subtitle EXE are checked too). Returns a dict (raises AssertionError on a failure)."""
     if saturn_music is None: saturn_music = sat_music_banks()
     S, disc, ins, n, out, tg, vf = _check_build_sectors(new_bin, orig_bin)
     od, = _check_build_layout(S, disc, ins, n, orig_bin, out)
@@ -3785,7 +3788,7 @@ def sound_id_table(sat_name, size, tone_of):
 def vab_split(hdr, body):
     """VAB header + body -> dict(head, progs, tones, vags): the header fields, the 128 programs (16 bytes each), 16 tones
     per program (32 bytes each) and the VAG list."""
-    magic, ver, vid, fsize, res, ps, ts, vs = struct.unpack('<4sIIIHHHH', hdr[:0x18])
+    magic, ver, vid, _, res, ps, ts, vs = struct.unpack('<4sIIIHHHH', hdr[:0x18])
     assert magic == b'pBAV' and ver in (6, 7)
     progs = [bytearray(hdr[0x20 + 16 * i:0x30 + 16 * i]) for i in range(128)]
     tones = [[bytearray(hdr[0x820 + 512 * p + 32 * t:0x820 + 512 * p + 32 * t + 32]) for t in range(16)] for p in range(ps)]
@@ -3855,7 +3858,7 @@ def build_boss_intro_bank(sat_name, tpl_n=0x29, tpl_sat='BS08B.PAC', unmute=()):
         tone_of[k] = len(tone_of)
         key = 60 + tone_of[k]
         if smp in tpl_by_sample:                     # Capcom converted this exact sample: reuse VAG + tone
-            tk, tlay, traw = tpl_by_sample[smp]
+            tk, _, traw = tpl_by_sample[smp]
             tB = sat_layer_raw(tpl_sat, 0, tk)[25]
             if sa not in vag_of:
                 vags.append(v['vags'][struct.unpack('<H', traw[0x16:0x18])[0] - 1]); vag_of[sa] = len(vags)
@@ -6913,7 +6916,9 @@ def build_music_bank(sat_name, tpl_n=0x2A, sfx_tpl_n=0x29, seq_song=None, tune=N
         shift, pitch-bend range from the voice header, TL + DISDL -> volume normalized to 127 for the loudest layer,
         DIPAN -> pan, EG -> ADSR (scsp_to_spu_adsr at the voice's median key), loops resampled so their length is a
         multiple of 28 (vag_encode_loop)); program 0 = Capcom's dummy; voice 0 (one-shot sounds) -> program 16 like
-        build_boss_intro_bank (tone k -> key 60 + k, muted level-0 layers left out).
+        build_boss_intro_bank (tone k -> key 60 + k, muted level-0 layers left out except the notes in jp_lines).
+      jp_lines: {note: sample or None} (jp_sat_lines): the JAPANESE voice lines; jp_native: keep them at the Saturn's
+      rate (not x2).
       - sound-ID table: the PSX entry rule (reference §Sound).
       psx_sfx: keep the PSX's own stage sounds instead (a bank that replaces an existing PSX song, ST03A for PBGM05):
         program 16 = that PBGM's program 16 (tones and ADPCM copied) and its sound-ID table as it is; a music voice 16
@@ -7168,7 +7173,7 @@ def build_music_bank(sat_name, tpl_n=0x2A, sfx_tpl_n=0x29, seq_song=None, tune=N
         for vv in {vv for vv, n in want}: progs[pv_of(vv)][1] = mvol
         info['mvol'] = mvol
     # ---- voice 0: one-shot sounds -> program 16 (as build_boss_intro_bank), or the PSX bank's own
-    hdr0, raws0 = voices[0]
+    _, raws0 = voices[0]
     tone_of = {}
     if psx_sfx:
         own = sfx_pac if sfx_pac is not None else psx_pbgm(bank - 1); ov = vab_split(own[4], own[0x201]); new_vi = {}
@@ -7431,7 +7436,7 @@ def patch_music_hook(disc, vf0):
                m_i(0x0B, V0, A2, 1),                           # sltiu a2, v0, 1   (loop count: 0 = forever)
                m_i(0x0D, 0, A1, 1), 0, 0, 0])                  # ori a1, zero, 1; nops; (jal 0x800C6474 kept)
 
-# ----------------------------------------------------------------- M8t3: Saturn Tengu Man stage music (README item 7)
+# ----------------------------------------------------------------- M8t3: Saturn Tengu Man stage music (README item 6)
 # Both versions of Tengu Man's stage song are on the disc: the PSX's PBGM05 (file-table entry 0x17 + 5) and the Saturn's
 # ST03A converted to a PSX bank with the PSX stage sounds kept (build_music_bank psx_sfx). The switch is the file-table
 # entry itself: the table in the EXE is read-only to the game (only 0x800FC238 reads it, copying LBA / size / type into a
@@ -8213,8 +8218,7 @@ def jp_movie_rows(disc, jp, lbas):
     """The boot_labo rows after PCOMMON's: each movie's file-table entry (US, JP at `lbas`), then the movie table's
     first two rows (US, and with the JP film's stop frame for the opening; the other rows are the same on both discs).
     The file table's sizes count 2336-byte units (the Form-2 payload), as the US entries show."""
-    exe = RawTrack(jp).file('SLPS_006.30'); t0 = struct.unpack_from('<I', exe, 0x18)[0]
-    jt = struct.unpack_from(f'<{PSX_MOVIE_N + 1}I', exe, 0x800 + JP_MOVIE_TABLE - t0)
+    jt = tuple(_jp_exe_words(jp)(JP_MOVIE_TABLE, PSX_MOVIE_N + 1))
     ut = disc.exe_words(PSX_MOVIE_TABLE, PSX_MOVIE_N)
     assert jt[1:4] == tuple(ut[1:4]) and jt[5] == ut[4] and jt[0] & 0xFFFF == ut[0] & 0xFFFF, 'JP movie table'
     words = []
@@ -8478,7 +8482,6 @@ SUB_CALLS = {0x800FD4A0: ('sub_movie_hook', SUB_MOVIE_SETUP), 0x800FDAA8: ('sub_
              0x800FDD2C: ('sub_strip_hook', SUB_LOAD_IMAGE), 0x800FDD84: ('sub_strip_hook', SUB_LOAD_IMAGE),
              0x800FDB6C: ('sub_strip_hook', SUB_LOAD_IMAGE)}   # call site: (hook, the call it replaces)
 SUB_HDR, SUB_MODE24 = 0x801555EC, 0x80155608   # the player's current STR header pointer, its 24-bit flag
-SUB_ASC = 13                     # baseline row within a line box (the glyphs' yo already include it)
 SUB_LH = 16                      # line pitch
 SUB_PAD = 2                      # rows / columns kept free for the outline
 SUB_ROWS = SUB_PAD * 2 + 2 * SUB_LH   # 36: the sheet's rows
@@ -8842,8 +8845,7 @@ def jp_name_rows(disc, jp):
     """Step 5's boot_labo rows: each pause-name animation step (US: the MEGA frame, JP: the JP EXE's ROCK frame),
     with the next word unchanged. Checked: the JP steps sit in the same place in their animations (the step before is
     the same word on both discs) and each ROCK frame's pieces are the same in the user's US PAC as on the JP disc."""
-    exe = RawTrack(jp).file('SLPS_006.30'); t0 = struct.unpack_from('<I', exe, 0x18)[0]
-    jw = lambda a: struct.unpack_from('<I', exe, 0x800 + a - t0)[0]
+    jr = _jp_exe_words(jp); jw = lambda a: jr(a, 1)[0]
     us5, us6 = (pac_chunks('psx', 'STAGE00')[t] for t in (5, 6))
     jc = {t: b for t, o, b in unpac_bytes(RawTrack(jp).file('STDATA/STAGE00.PAC'))}
     def frame(c5, c6, f):
@@ -8883,7 +8885,8 @@ def jpn_sign(c):
 def drop_znull(disc):
     """The new disc layout (README items 14-16, step 3): the silent last track ZNULL.DAT (CD track 3, read by
     nothing, 02a) is left off: its ISO record (the root directory's last) is cleared and the PVD volume size ends with
-    END1.DA (track 2). The release writes Track 1 and Track 2 only (release_build)."""
+    END1.DA (track 2). The release writes Track 1, Track 2, with the JP discs the JP ending as Tracks 3-4, and a short
+    silent last track (release_build)."""
     rl, ro, ext, sz = disc.iso_record('ZNULL.DAT'); L = disc.read(rl, 2048)[ro]
     sec = disc.read(rl, 2048); assert not any(sec[ro + L:]), 'ZNULL.DAT is not the last record'
     disc.write(rl, ro, bytes(L))
@@ -9281,8 +9284,8 @@ def ene_picture(sat):
 
 # ----------------------------------------------------------------- item 13: the CUSTOMIZE MODE window's MUSIC picture
 # An original drawing (no game data): a CD on mid blue, PSX = black with a faint light streak, Saturn = warm silver
-# with two gold / green / pink bands, a fixed beamed note bottom right (tools\cd_design.py is the approved design; this
-# is the same drawing in integer arithmetic, so every system builds the same bytes). 110 x 110, 4 x 4 subsamples, 15-bit;
+# with two gold / green / pink bands, a fixed beamed note bottom right (the approved design script, cd_design.py, is archived;
+# this is the same drawing in integer arithmetic, so every system builds the same bytes). 110 x 110, 4 x 4 subsamples, 15-bit;
 # spins one turn in 32 steps (one every 3 frames: 1.6 s). On the console: one 8-bpp image per version whose two halves
 # (rows 0-54, 55-109) each have their own 256-color CLUT, one CLUT pair stored per step (the colors that do not turn
 # keep their entries; the turning ones are fitted per step).
@@ -9363,7 +9366,7 @@ def _cd_note(x8, y8):
 
 @_memo
 def cd_frames(kind):
-    """The CD's 32 steps: (32, size, size) 15-bit colors (bit 15 clear), as tools\\cd_design.py draws them."""
+    """The CD's 32 steps: (32, size, size) 15-bit colors (bit 15 clear), as the archived design script cd_design.py draws them."""
     import numpy as np
     P = CD_PIC; S = P[kind]; N, SS = P['size'], P['ss']; n = N * SS; R = P['r8']; Q = 1 << 16
     iy, ix = np.mgrid[0:n, 0:n].astype(np.int64)
@@ -9588,7 +9591,7 @@ def boot_data(jp=None):
     # the title and the window (CUSTOMIZE MODE layout)
     ti, tw = boot_title()
     blobs.append(V['title'] + ((tw + 3) // 4, 16, _boot_4bpp(ti, (tw + 3) // 4)))
-    pa, pb, inner = boot_pv(); PW, PH = BOOT_PV['size']
+    pa, pb, _ = boot_pv(); PW, PH = BOOT_PV['size']
     blobs.append(V['pv'][0] + ((PW + 3) // 4, PH, _boot_4bpp(pa, (PW + 3) // 4)))
     blobs.append(V['pv'][1] + ((PW + 3) // 4, PH, _boot_4bpp(pb, (PW + 3) // 4)))
     sp9 = np.frombuffer(pac_chunks('psx', 'SELECT')[9], '<u2').reshape(-1, 16)
@@ -10192,7 +10195,8 @@ M7_BONUS_BASE = 0x801E4690           # bonus overlay, loaded by the title hook a
 M7E_MUSIC_VF = 0x801E4658            # = PSX_FILETAB + 12 * (vf0 + 0x46); entries for music 0x46-0x49 (checked in patch_m7a)
 
 # ---- Wood Man's / Cut Man's appear jingle (music 0x46 / 0x48) follows the level's music choice (README item 11): both
-# stage overlays hold BGM_VF_N entries at M7E_MUSIC_VF (music 0x46-0x49, then 0x46 PSX / Saturn, 0x48 PSX / Saturn)
+# stage overlays hold BGM_VF_N entries at M7E_MUSIC_VF (music 0x46-0x49, then 0x46 PSX / Saturn, 0x48 PSX / Saturn,
+# then the six JAPANESE entries in JP_CW_ORDER)
 # and bgm_sel right after them; the two ports' play_bgm calls go to bgm_sel, which copies the version the level's
 # other music uses (the file-table entry of Stage Boss Appear's music: a converted Saturn bank or the PSX file) into
 # the 0x46 / 0x48 entry before play_bgm. The Bonus Mode overlay (above the first four entries) never plays them.
@@ -11654,7 +11658,7 @@ def gi_screen(sat=None):
     low = [r for r in recs if r[0] != 0xFF and struct.unpack('>h', r[6:8])[0] > ys[5]]
     exit_f = recs[rows[5]][1]
     assert len(low) == 1 and low[0][1] == M7B_PROMPT_FRAME, 'ANIMATION: records below EXIT'
-    (gt, gb), (et, eb), (pt, pb) = gi_ink(f, exit_f, M7B_PROMPT_FRAME)
+    (_, gb), (et, eb), (pt, pb) = gi_ink(f, exit_f, M7B_PROMPT_FRAME)
     gap = ny[6] + et - (ny[5] + gb) - 1                # blank lines between GAME INFORMATION and EXIT
     py = ny[6] + eb + 1 + gap - pt                     # the prompt's y: the same blank lines below EXIT
     assert gap > 0 and py + pb < 240 - 4, 'ANIMATION: bottom edge'
@@ -11875,7 +11879,8 @@ def m7d_letter():
 # the audio tracks (RELEASE_AUDIO_MD5; each counted from its INDEX 00, as Redump's per-track files). Users give the
 # complete disc: a missing track stops the builder. A Track 1 that differs stops it; an audio track that differs only
 # gives a note, because most rippers don't correct the drive's read offset (the audio is shifted by a few samples,
-# inaudible, but the md5 differs); the PSX audio tracks are copied into the output as the user gave them. The md5
+# inaudible, but the md5 differs); Track 2 (and with the JP discs the JP PlayStation Tracks 2-3) is copied into the
+# output as the user gave it, Track 3 (ZNULL) is left off and a silent track ends the disc. The md5
 # of the image the tested toolchain produces is RELEASE_OUT_MD5; another compiler build may give a different (still valid) image.
 RELEASE_VERSION = '1.1.0'
 RELEASE_IN_MD5 = {'psx': '4e9e6dcf27ea0e15c5f4d1f93c800378', 'sat': 'a4d575cd681b7d7c88b45d639ed7ffb7',
@@ -11958,6 +11963,7 @@ def find_disc(kind, path):
     or a folder holding its .cue and .bin files (searched with subfolders). Returns (cue, tracks); every problem ends
     with a message for the user."""
     other = {'psx': 'sat', 'sat': 'psx', 'jp': 'sat', 'jpsat': 'psx'}[kind]
+    folder = {'psx': 'sat', 'sat': 'psx', 'jp': 'satjp', 'jpsat': 'psxjp'}[kind]   # where the other kind belongs
     label = {'psx': 'PlayStation', 'sat': 'Saturn', 'jp': 'Japanese PlayStation', 'jpsat': 'Japanese Saturn'}
     if not os.path.exists(path):
         raise SystemExit(f'Folder not found: {path}\n  Copy the folder holding the {label[kind]} disc (its .cue and .bin files) into '
@@ -11977,7 +11983,7 @@ def find_disc(kind, path):
         k = disc_kind(tr[0])
         if k is None: notes.append(f'  {c}: not a PlayStation or Saturn disc image (raw BIN/CUE needed)'); continue
         if k == other:
-            notes.append(f'  {c}: this is a {label[other]} disc; it belongs in the "{other}" folder'); continue
+            notes.append(f'  {c}: this is a {label[other]} disc; it belongs in the "{folder}" folder'); continue
         print(f'  checking {os.path.basename(c)} ...', flush=True)
         m = _md5_range(tr[0]['file'], tr[0]['start'], tr[0]['end'])
         if m == RELEASE_IN_MD5[kind]:
@@ -12071,7 +12077,7 @@ def release_build(discs, out_dir, keep_work=False):
     then a short silent last track, SILENT_TAIL_SECTORS) into out_dir. discs: 'psx', 'sat', and 'jp' with 'jpsat'
     (both or neither)."""
     import shutil, tempfile
-    pcue, ptr = discs['psx']; scue, st = discs['sat']
+    pcue, ptr = discs['psx']; _, st = discs['sat']
     assert bool(discs.get('jp')) == bool(discs.get('jpsat')), 'the Japanese discs: both or neither'
     for t in ptr[1:]:
         if not os.path.exists(t['file']):
@@ -12133,11 +12139,9 @@ def release_build(discs, out_dir, keep_work=False):
         with open(os.path.join(out_dir, name), 'wb') as f: f.write(bytes(2352 * SILENT_TAIL_SECTORS))
         lines += [f'FILE "{name}" BINARY', f'  TRACK {no:02d} AUDIO', '    INDEX 00 00:00:00', '    INDEX 01 00:02:00']
         with open(os.path.join(out_dir, f'{RELEASE_NAME}.cue'), 'w', newline='\r\n') as f: f.write('\n'.join(lines) + '\n')
-        with open(out_t1, 'rb') as f:
-            h = hashlib.md5()
-            for b in iter(lambda: f.read(1 << 22), b''): h.update(b)
+        h = _md5_range(out_t1, 0, os.path.getsize(out_t1))
         progress('write', len(keep) + 1, len(keep) + 1, 'Writing the tracks')
-        return h.hexdigest()
+        return h
     finally:
         PROGRESS.close(); PROGRESS = None
         tempfile.tempdir = None
@@ -12182,7 +12186,7 @@ def release_main(argv=None):
         print('\n  Note: these audio tracks are not byte-identical to the Redump dump:')
         for n in RELEASE_NOTES: print(f'    {n}')
         print('  This usually means the ripping program did not correct the drive\'s read offset: the music is the same, '
-              'shifted by a fraction of a millisecond, and the build is fine. The PlayStation audio tracks were copied as '
+              'shifted by a fraction of a millisecond, and the build is fine. The audio tracks were copied as '
               'you gave them. For an exact match, dump the discs with redumper, DiscImageCreator or MPF.')
 
 def main():
