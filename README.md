@@ -87,6 +87,8 @@ It contains no copyrighted material: no game data, no game code and no patches. 
 
 Commit messages start with `[built]` (built and checked headlessly), `[verified]` (tested in an emulator or on real hardware) or `[docs]`. A `[verified]` commit marks each tested milestone.
 
-## Disclaimer
+## Disclaimers
 
 This is an unofficial fan project. It is not affiliated with, endorsed by or sponsored by Capcom or Sega. Mega Man is a trademark of Capcom; PlayStation is a trademark of Sony Interactive Entertainment; Sega Saturn is a trademark of Sega. These names are used only to identify the games and systems the tool works with.
+
+**AI use:** The code and reverse engineering in this project were done with Claude, an AI model by Anthropic. The project's owner directs the work, makes the decisions and tests every release on real hardware. The English movie subtitles were translated with Claude's help and worded by the project's owner. No AI-generated images, music or voices are used.
