@@ -17,7 +17,7 @@ Made with AI assistance; see [Disclaimers](#disclaimers).
 **From the Japanese versions (optional)**
 
 - The Japanese intro, logo, voices, movies, ending song and credits, with the Japanese names in the English text
-- English subtitles for the story movies (v1.1.0 covers the first two; the other two come with the next release)
+- English subtitles for the story movies
 - The Battle & Chase and Super Adventure Rockman adverts
 
 ## How to use
@@ -27,7 +27,7 @@ Download the latest `mm8-complete-vX.Y.Z-windows-x64.zip` from [Releases](https:
 ### What you need
 
 - Windows 10 or 11 (64-bit). Nothing to install: Python and the compiler are included.
-- About 1.5 GB of free disk space while it runs.
+- About 1.5 GB of free disk space while it runs (2 GB with the Japanese discs).
 - Complete BIN/CUE dumps of **both US discs** (every track; one .bin per track or one .bin for the whole disc, each with its .cue):
 
 | Disc | Track | MD5 (Redump) |

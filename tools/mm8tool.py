@@ -12077,7 +12077,7 @@ def m7d_letter():
 # inaudible, but the md5 differs); Track 2 (and with the JP discs the JP PlayStation Tracks 2-3) is copied into the
 # output as the user gave it, Track 3 (ZNULL) is left off and a silent track ends the disc. The md5
 # of the image the tested toolchain produces is RELEASE_OUT_MD5; another compiler build may give a different (still valid) image.
-RELEASE_VERSION = '1.1.0'
+RELEASE_VERSION = '1.2.0'
 RELEASE_IN_MD5 = {'psx': '4e9e6dcf27ea0e15c5f4d1f93c800378', 'sat': 'a4d575cd681b7d7c88b45d639ed7ffb7',
                   'jp': '344c936c22eae6366af2ba77ddab2a29',   # jp / jpsat: Rockman 8: Metal Heroes (Japan) on the
                   'jpsat': 'afa3fc604ddbcb5783f778d2634c5064'}   # PlayStation / Saturn: optional, both together
@@ -12085,8 +12085,8 @@ RELEASE_AUDIO_MD5 = {'psx': {2: 'a75dcbb5c831a966c47563e7ea4150c9', 3: '2d7b5e8e
                      'sat': {2: 'a2201327867523e4e31de62c445e2996'},
                      'jp': {2: '6edb62869b5d6adf05b4aadebe99d617', 3: 'f0e12267d54a0e3ea83627c2dc7484c2', 4: '2d7b5e8e94a91bf5423b2356f6a34863'},
                      'jpsat': {2: '6edb62869b5d6adf05b4aadebe99d617', 3: 'cdbf5a1dcb5d6c86adda6507177e463a'}}
-RELEASE_OUT_MD5 = {'us': '3fc60ae8c2b2acbd7bdb6812f03d8a22',   # the tested Track 1: the US discs only,
-                   'jp': '16a25a5ff0306b8a746733d93ccfddd5'}   # with both Japanese discs
+RELEASE_OUT_MD5 = {'us': 'c03bbfc1827cba5abbd92fe3f7bb6b9f',   # the tested Track 1: the US discs only,
+                   'jp': '639ed4b88a4469624ce86a53b8614a13'}   # with both Japanese discs
 RELEASE_NAME = 'Mega Man 8 - Complete'
 _RAW_SYNC = b'\x00' + b'\xff' * 10 + b'\x00'
 
