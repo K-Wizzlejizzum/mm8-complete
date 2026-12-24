@@ -869,20 +869,32 @@ def elf_image(elf):
 MIPS1_BAD = {'beql', 'bnel', 'beqzl', 'bnezl', 'blezl', 'bgtzl', 'bltzl', 'bgezl', 'bltzall', 'bgezall', 'll', 'sc', 'sync', 'teq', 'tne',
              'tge', 'tgeu', 'tlt', 'tltu', 'teqi', 'tnei', 'movn', 'movz', 'mul', 'madd', 'maddu', 'msub', 'msubu', 'clz', 'clo',
              'ldc1', 'sdc1', 'lwc1', 'swc1'}
-_LOADS = {'lb', 'lbu', 'lh', 'lhu', 'lw', 'lwl', 'lwr'}
+_LOADS = {'lb', 'lbu', 'lh', 'lhu', 'lw', 'lwl', 'lwr', 'mfc0', 'mfc2', 'cfc2'}
+_JUMPS_ALWAYS = {'j', 'jal', 'jr', 'jalr', 'b', 'bal'}
+
+def _reads(i):
+    """Registers an instruction reads (Capstone's register access lists)."""
+    r, _ = i.regs_access()
+    return {i.reg_name(x) for x in r}
 
 def check_r3000(data, base, code_end=None):
     """Static R3000 check of compiled code: no MIPS II+ opcodes, load-delay slot not reading the loaded
-    register, no mult/div within 2 instructions after mfhi/mflo. Returns a list of problems (empty = OK)."""
+    register (any read: sources, branch operands, store data or base, jr / jalr, mtc0 / mtc2; an lwl / lwr pair
+    merging into the same register is allowed; a load in an unconditional jump's delay slot is not followed by the next
+    word), no mult/div within 2 instructions after mfhi/mflo. Returns a list of problems (empty = OK)."""
     import capstone as c
     md = c.Cs(c.CS_ARCH_MIPS, c.CS_MODE_MIPS32 | c.CS_MODE_LITTLE_ENDIAN); md.detail = True
     ins = list(md.disasm(data[:(code_end - base) if code_end else len(data)], base)); bad = []
     for k, i in enumerate(ins):
         if i.mnemonic in MIPS1_BAD: bad.append(f'{i.address:#x}: {i.mnemonic} is not MIPS I')
         if i.mnemonic in _LOADS and k + 1 < len(ins):
-            dst = i.op_str.split(',')[0].strip(); nxt = ins[k + 1]
-            if dst != '$zero' and dst in [o.strip().split('(')[-1].rstrip(')') for o in nxt.op_str.split(',')[1:]] + ([nxt.op_str.split(',')[0].strip()] if nxt.mnemonic in ('sw', 'sh', 'sb', 'jr', 'jalr') else []):
-                bad.append(f'{nxt.address:#x}: uses {dst} in the load delay slot of {i.address:#x}')
+            dst = i.op_str.split(',')[0].strip().lstrip('$'); nxt = ins[k + 1]
+            if k and ins[k - 1].address == i.address - 4 and ins[k - 1].mnemonic in _JUMPS_ALWAYS: dst = 'zero'
+            if nxt.address != i.address + 4: dst = 'zero'
+            reads = _reads(nxt)
+            if nxt.mnemonic in ('lwl', 'lwr') and nxt.op_str.split(',')[0].strip().lstrip('$') == dst: reads.discard(dst)
+            if dst != 'zero' and dst in reads:
+                bad.append(f'{nxt.address:#x}: uses ${dst} in the load delay slot of {i.address:#x}')
         if i.mnemonic in ('mfhi', 'mflo'):
             for j in ins[k + 1:k + 3]:
                 if j.mnemonic in ('mult', 'multu', 'div', 'divu', 'mthi', 'mtlo'): bad.append(f'{j.address:#x}: {j.mnemonic} too close to {i.mnemonic}')
@@ -2224,8 +2236,9 @@ def patch_m8_demos(disc):
 
 # ---- README item 13: the ENEMY LAYOUT row of CUSTOMIZE MODE (03 §Open plans "13 - ENEMIES row"): the Saturn's enemies (the
 # build's lists, items 3 and 7) or the PSX's. A global choice, byte ENE_E of item 11's MUS_DATA (1 = Saturn; 0 = PSX,
-# the image's value at power-on); the row's caption is ENEMY LAYOUT. PSX mode swaps only the enemy records (pool byte 0 / 1 = P2) for the PSX's, in the PSX's
-# order, Tengu Man's platforms (STAGE03 P3 type 0x13, ENE_P3), the intro stage's bird flocks (P4 type 0x04, ENE_P4)
+# the image's value at power-on); the row's caption is ENEMY LAYOUT. PSX mode swaps the enemy records (pool byte 0 / 1 = P2) for the PSX's, in the PSX's
+# order, the item pickups (P3 type 0x00, every stage, ENE_P3_ALL), Tengu Man's platforms (STAGE03 P3 type 0x13) and
+# Frost Man's breakable pillars (STAGE01 P3 type 0x04) (ENE_P3), the intro stage's bird flocks (P4 type 0x04, ENE_P4)
 # and the enemy spawners of STAGE07 (P5 type 0x27) and STAGE08 (P5 type 0x25) (ENE_P5) for the PSX's; every other record stays the Saturn's
 # (the water records, Cut Man's alarm, Wood Man's arena; the two PSX floor bolts stay out); Wood Man and Cut Man stay;
 # the PSX's type-0x22 records of STAGE05 (the
@@ -2245,7 +2258,9 @@ ENE_LIST, ENE_DEMO_REC = 0x801C2B3C, 0x80060000        # its entries 0x0A (the l
 JPN_TEXT = 0x800A0000                                  # its entry 0x12: the stage text (README items 14-16, step 5)
 ENE_KEEP = {'STAGE08': {0x63}, 'STAGE08B': {0x63}, 'STAGE09': {0x62}}   # Saturn P2 types kept: Wood Man, Cut Man
 ENE_DROP = {'STAGE05': {0x22}, 'STAGE05B': {0x22}}                      # PSX P2 types dropped: the bat's entry
-ENE_P3 = {st: {0x13} for st in ('STAGE03', 'STAGE03B', 'PDEMO03')}       # P3 types swapped too: Tengu Man's platforms
+ENE_P3 = {**{st: {0x13} for st in ('STAGE03', 'STAGE03B', 'PDEMO03')},    # P3 types swapped too: Tengu Man's platforms,
+          **{st: {0x04} for st in ('STAGE01', 'PDEMO01')}}                # Frost Man's breakable pillars
+ENE_P3_ALL = {0x00}                                    # P3 types swapped in every list: the item pickups
 ENE_P4 = {st: {0x04} for st in ('STAGE00', 'PDEMO00')}                    # P4 types swapped too: the intro stage's bird flocks
 ENE_P5 = {**{st: {0x27} for st in ('STAGE07', 'STAGE07B')},               # P5 types swapped too: the enemy spawners of
           **{st: {0x25} for st in ('STAGE08', 'STAGE08B')}}               # Astro Man's and Search Man's stages
@@ -2278,13 +2293,14 @@ def ene_plan(st):
     """(Saturn list, removed Saturn indices, [(final position, PSX record)] added, final PSX-mode list) of `st`: the
     Saturn's P2 records not in a longest common subsequence with the PSX's are removed, the PSX's not in it are added
     right before the next shared one, so the final order of the swapped records is the PSX's. Swapped: the P2 records
-    (Wood Man and Cut Man kept, the PSX's STAGE05 bat entries dropped), in STAGE03 the P3 platforms (ENE_P3) and in
+    (Wood Man and Cut Man kept, the PSX's STAGE05 bat entries dropped), the P3 item pickups (ENE_P3_ALL), in STAGE03 the P3
+    platforms and in STAGE01 the P3 breakable pillars (ENE_P3), in
     STAGE00 the P4 bird flocks (ENE_P4), in STAGE07 / STAGE08 the P5 enemy spawners (ENE_P5)."""
     S, P = _ene_recs('sat', st), _ene_recs('psx', st)
-    keep, drop, p3, p4, p5 = (ENE_KEEP.get(st, set()), ENE_DROP.get(st, set()), ENE_P3.get(st, set()), ENE_P4.get(st, set()),
+    keep, drop, p3, p4, p5 = (ENE_KEEP.get(st, set()), ENE_DROP.get(st, set()), ENE_P3.get(st, set()) | ENE_P3_ALL, ENE_P4.get(st, set()),
                               ENE_P5.get(st, set()))
     swap = lambda r: ((r[3] < 2 and r[1] not in keep) or (r[3] == 2 and r[1] in p3) or (r[3] == 3 and r[1] in p4)
-                      or (r[3] == 4 and r[1] in p5))   # enemies, Tengu Man's platforms, the intro's birds, the spawners
+                      or (r[3] == 4 and r[1] in p5))   # enemies, item pickups, Tengu Man's platforms, Frost Man's pillars, the intro's birds, the spawners
     sidx = [i for i, r in enumerate(S) if swap(r)]
     ps = [r for r in P if swap(r) and not (r[3] < 2 and r[1] in drop)]
     pr = _ene_lcs([S[i] for i in sidx], ps)
@@ -3373,7 +3389,7 @@ def build_image(src_bin, out_bin, workdir=None, extra_patches=(), saturn_music=N
         disc.write(info['m7_bonus_lba'], info['m7_music_vf_off'] + 48, bj)
         jm = patch_jp_movies(disc, nxt, jp, m8k); nxt += jm['jp_movie_sectors']; info.update(jm)   # step 3: the movies
         disc.write(info['m7_bonus_lba'], info['m7_gi_off'], struct.pack('<3I', *jp_gi_words(disc, jp, jm['jp_gi'][0])))   # item 14
-        je = patch_jp_ending(disc, nxt, jp, m8k); nxt += je['jp_end_sectors']; info.update(je)     # step 4: the ending
+        je = patch_jp_ending(disc, nxt, jp, m8k, jp_sat); nxt += je['jp_end_sectors']; info.update(je)     # step 4: the ending
         info.update(patch_jp_names(disc, jp, m8k))                                          # step 5: the names in the dialogue
     info.update(patch_resident(disc, (m8t['tengu_lba'], m8t['tengu_size']), sat, m8k['boot_screen'], workdir))   # resident code: water dispatcher, item 11
     info.update({'m8w_' + k if not k.startswith('m8w') else k: v for k, v in m8w.items()})
@@ -3535,7 +3551,7 @@ def _check_build_patches(demo_tail, disc, od, out, saturn_music, tg, vf, jp=None
         pe_ = pr_ + 5 + 5 * (PSX_MOVIE_N + 1)
         out.update(_check_jp_movies(disc, jp, lw_[pr_ + 5:pe_], out['form2']))
         assert tuple(lw_[pe_ + 5 * JP_END_ROWS:]) == tuple(jp_name_rows(disc, jp)), 'JP pause name rows'
-        out.update(_check_jp_ending(disc, jp, lw_[pe_:pe_ + 5 * JP_END_ROWS], demo[m7len + jc_:m7len + jc_ + 4 * JP_CRED_W], Psx.OVL_BASE + m7len + jc_))
+        out.update(_check_jp_ending(disc, jp, lw_[pe_:pe_ + 5 * JP_END_ROWS], demo[m7len + jc_:m7len + jc_ + 4 * JP_CRED_W], Psx.OVL_BASE + m7len + jc_, jp_sat))
     else: assert out['jp_vf'] == [(0, 0, 0)] * (BGM_VF_N - 8) and lw_ == (0,) * nw_ and not out['form2'] and not any(demo[m7len + jm_:m7len + jm_ + JP_MUS_N] + demo[m7len + js_:m7len + js_ + 4] + demo[m7len + jc_:m7len + jc_ + 4 * JP_CRED_W]), 'JP words without the JP disc'
     out.update(_check_jp_names(disc, jp))
     tv_ = ti['tv_off']; assert list(struct.unpack_from('<4I', demo, m7len + tv_)) == title_voice_words(od, jp), 'title voice words'
@@ -3641,14 +3657,14 @@ def _check_jp_movies(disc, jp, rows, form2):
     assert set(form2) <= secs and len(secs) == sum(n for _, _, n in jp_movie_list(jp)) + gn, 'Form-2 sectors outside the JP movies'
     return dict(jp_movies=list(zip(lbas, [n for _, _, n in jp_movie_list(jp)])), jp_gi=(gl, gn), jp_movie_form2=len(form2))
 
-def _check_jp_ending(disc, jp, rows, cred, cred_at):
+def _check_jp_ending(disc, jp, rows, cred, cred_at, jp_sat):
     """check_build, step 4: the JP ENDING.PAC copy (= a fresh build from the image's own ENDING.PAC), the credits'
     page state copy in DEMO.BIN and the three switch rows."""
     rl, ro, ext, sz = disc.iso_record('STDATA/ENDING.PAC')
-    pac = jp_ending_pac(disc.read(ext, sz), jp)
+    pac = jp_ending_pac(disc.read(ext, sz), jp, jp_sat)
     assert tuple(rows) == tuple(jp_end_rows(disc, jp, rows[3], len(pac), cred_at)), 'JP ending rows'
     assert disc.read(rows[3], len(pac)) == pac, 'JP ENDING.PAC'
-    assert cred == struct.pack(f'<{JP_CRED_W}I', *jp_cred_words(disc, jp, cred_at)), 'JP credits page state'
+    assert cred == struct.pack(f'<{JP_CRED_W}I', *jp_cred_words(disc, jp, cred_at, jp_sat)), 'JP credits page state'
     bad = check_r3000(cred, cred_at); assert not bad, bad
     return dict(jp_ending=(rows[3], len(pac)), jp_end_song=tuple(rows[8:10]), jp_cred=cred_at)
 
@@ -7553,14 +7569,15 @@ TEXT_FONT = {
 #  - OPTION MODE's fonts: LABO.PAC chunk 0x102's font page (both fonts in one 4-bpp page, picked by the CLUT:
 #    palette 48 white, palette 50 the highlighted orange), drawn with the game's 16 x 16 cells and spacing;
 #  - the arrows (5 x 9, drawn for this tool) in the font's orange.
-BOOT_BUF = 0x80080000                  # RAM the boot data is read to: zero and unused until the intro movie (02e)
+BOOT_BUF = 0x80078000                  # RAM the boot data is read to: zero and unused until the intro movie (02e)
 BOOT_BUF_END = 0x800C0000
 BOOT_PRIMS = BOOT_BUF - 0x2000          # the boot screen's primitives: 2 x 0x400 words right below it (02e: RAM
                                        # 0x80063800-0x800BFFFF is zero at the boot screen)
 BOOT_VRAM = dict(rays=(640, 256), box=(960, 280), font=(960, 256), clut=640, clut_y=496,
                  title=(768, 256), pv=((768, 272), (832, 256)),   # the title and the window
                  pic=((768, 398), (868, 256)),   # the window's picture of the highlighted row (one at a time): ENEMY
-                                       # LAYOUT's as left and right halves (15 bpp), MUSIC's CD in the left (8 bpp)
+                                       # LAYOUT's, VERSION's and SUBTITLES' as left and right halves (15 bpp), MUSIC's
+                                       # CD in the left (8 bpp)
                  cd_clut=(640, 508),   # the CD's CLUTs (top half, bottom half), rewritten every step (below every picture)
                  help_text=((896, 458), (934, 366)), help=((896, 366), (896, 412)), help_split=152, help_clut=(832, 500), help_text_clut=(848, 500))   # the help texts (2 x 21 rows), the help
                                        # box's picture and CLUT (BOOT_FRAME), the help text's CLUT
@@ -7796,100 +7813,59 @@ def jp_labo_pac(jp):
     return pac_build(ents), dict(us_add=adds[0], jp_add=adds[1], tiles=len(tiles), pals=chg, set_bytes=len(sub), sub_tiles=nsub)
 
 # The JP title logo's subtitle in English: with JAPANESE the title shows ROCKMAN 8 with METAL HEROES under it in place of
-# the katakana line (title record 3 = frame 0 of the logo set). The letters are drawn for this tool (JP_SUB_GLYPHS: '#'
-# = ink; a row starting with 'x' is repeated to reach the height), slanted, then outlined and shadowed in the subtitle's
-# own palette (palette indices, checked against its colors at build time). Stroke weights as the katakana's
-# (measured by its fill runs): horizontal strokes 4 px tall, vertical ones 2 px wide; its lean (the box ロ's sides:
-# 1 px per 4.5-4.8 rows) and the 4 px between letters (ー to ロ to ー).
-JP_SUB = dict(text='METAL HEROES', h=18, size=17, gap=4, slant=(47, 10), x=-94, y=15, dark=12)   # letter height as
-                                        # drawn, letter height on screen (every size scaled by size / h at 8x: strokes, widths,
-                                        # gaps), px between letters, 1 px right per slant[0] / slant[1] rows (on screen), the
-                                        # picture's top-left relative to the title record (left edge at screen x 66),
-                                        # the rows (from the outline's top) whose shadow is dark (as the
-                                        # katakana: dark over its top three fifths, light below)
+# the katakana line (title record 3 = frame 0 of the logo set). JP_SUB_PIC is our own artwork for this tool, stored as
+# pixels: the letters set in DejaVu Sans Condensed Bold Oblique (the bundle's licenses folder has the DejaVu license),
+# 17 px tall, squeezed to 0.63 of their width, leaning exactly 1 px per 5 rows, word space 3.2 px, edges shaded from the
+# outlines by coverage, then outlined and shadowed in the subtitle's own palette (palette indices, checked against its
+# colors at build time): white fill, three grays at the edges, an outline, one shadow block 2 px down-right (dark in
+# the upper rows, light below). Letters 113 x 17 px at screen (85, 86): as far below
+# ROCKMAN as the katakana (7 px at the closest point) and clear of the 8.
+JP_SUB = dict(x=-76, y=13)              # the picture's top-left relative to the title record (screen x 84, y 85)
 JP_SUB_INK = dict(fill=1, bottom=2, left=3, edge=5, outline=10, shadow1=7, shadow2=6)   # palette indices of the logo
                                         # palette: white, three grays from light to dark (the edges by coverage),
                                         # outline, shadow (shadow1: its upper rows, shadow2: the rows below)
-JP_SUB_AA = 8                           # the letters are drawn at 8x and shrunk (coverage 0-64 per pixel)
-JP_SUB_COVER = (26, 36, 46, 58)         # coverage from which a pixel is ink (darkest gray), mid gray, light gray, white
-                                        # (ink from 26 / 64: rows 9 px wide in the 9-px letters, as the box ロ's)
-JP_SUB_GLYPHS = {
-    'M': ['##......##', '###....###', '####..####', '##########', 'x##..##..##'],
-    'E': ['#########', '#########', '#########', '#########', 'x##.......', '########.', '########.', '########.',
-          '########.', 'x##.......', '#########', '#########', '#########', '#########'],
-    'T': ['#########', '#########', '#########', '#########', 'x...##....'],
-    'A': ['...###...', '.#######.', '#########', '#########', 'x##.....##', '#########', '#########', '#########',
-          '#########', 'x##.....##'],
-    'L': ['x##.......', '#########', '#########', '#########', '#########'],
-    'H': ['x##.....##', '#########', '#########', '#########', '#########', 'x##.....##'],
-    'R': ['########.', '#########', '#########', '#########', 'x##.....##', '#########', '#########', '#########',
-          '########.', '##.####..', '##.####..',
-          '##..####.', '##..####.', '##...####', '##...####'],
-    'O': ['.#######.', '#########', '#########', '#########', 'x##.....##', '#########', '#########', '#########',
-          '.#######.'],
-    'S': ['.########', '#########', '#########', '#########', 'x##.......', '########.', '#########', '#########',
-          '.########', 'x.......##', '#########', '#########', '#########', '########.'],
-    ' ': ['x.'],
-}
+JP_SUB_KEY = {'.': None, '1': 'fill', '2': 'bottom', '3': 'left', '5': 'edge', '#': 'outline', '7': 'shadow1', '6': 'shadow2'}
+JP_SUB_PIC = (                          # one string per row; characters as JP_SUB_KEY ('.' = transparent)
+    '...#####..#########################.######..#####.......####..#####################.....#######..#########.########..',
+    '...#211##.#5112##2111112#111111112#7#3115#7.#212#7.....##11#7.#115##1111115##11112##..###21115#7.#1111112###211115#7.',
+    '...#1115###1113##1111113#111111113###1115#77#113#77....#511#7##11##5111111##5111111##.#5111111##7#1111113##2111113#77',
+    '..##1115##51115##11111155111111115##51115#77#115#77....#311#7#511##3111111##31111115###11111113###1111115#51111115#77',
+    '..#51115##2111##5115555##55311555###21113#7##11##77....#212#7#312##2125555##212#5115##3115##111##5115555##212###2##77',
+    '..#31115##1111##311########311######11113#7#511#777....#113#7#213##113######113##115##113###211##312######11##7###777',
+    '..#21213#21212##212####777#212#777#312213#7#312#777....#115###115##115######115##11##511##7#311##213####7#11###777777',
+    '..#11513#12213##112333#777#113#77##115213#7#213#77....##11333311###113333##511##511##212#77#311##112333#7#1113##.777.',
+    '.##11#13315115##111111#77##115#77#511#213#7#115#77....#511111111##5111111##31153113##113#77#311##111111#7#11111##....',
+    '.#511#1211#11##5111111#77#511##77#213#213###11##77....#311111111##3111112##2111112###115#77#212#5111111#7#211111#7...',
+    '.#312#1115#11##3112222#77#311#77##11##313##511#777....#211222112##2112225##111111###511##77#113#3112223#7##21111##7..',
+    '.#213#111#511##212#####66#212#66#311##213##312#666....#115###113##115######1123113##511#66##115#213#####66###2115#6..',
+    '.#115#213#312##113#666666#113#6##11111113##213#66....##11##6#115##11##666##11##212##311#66#311##115#66666666##11##66.',
+    '##11##21##213##115#666666#115#6#511111112##115#66....#511#6##11##511#6666#511##312##511####113##11##666####6##11#666.',
+    '#511##33##115##115#####.##11##6#211111112##113#####..#312#6#511##311######312##311##5113##211##5115#####32###211#666.',
+    '#312######11##51111115#6#511#6##115###312#51111115#6.#212#6#312##2111111##213##511###11111113##3111111##21121113#66..',
+    '#213#666#511##3111111##6#312#6#311##6#312#3111111##66#115#6#213##1111112##115##511#6#3111112###2111111##1111112##66..',
+    '#115#666#312##2111111#66#213#6#113#66#312#2111111#666#11##6#115##1111113##11####11#6##21112##6#1111112##511112##666..',
+    '#####66.##############66#####6#####66#############666####66##################66####66#######66#################6666..',
+    '.666666..666666666666666.666666666666.66666666666666..6666666666666666666666666666666.6666666666666666666666666666...',
+    '..66666...66666666666666..66666.66666..6666666666666...6666..666666666666666666..6666..6666666..66666666666666666....',
+)
 
 def jp_sub_picture():
-    """The English subtitle as palette indices (numpy array, 0 = transparent), drawn from JP_SUB_GLYPHS: the letters
-    at JP_SUB_AA times the resolution, slanted row by row there (so the lean steps by fractions of a pixel), then shrunk
-    back; each pixel's ink coverage picks white or one of the palette's grays (smooth edges, as the katakana's grays
-    do), then the outline, the shadow and the closed-off gaps. Integer arithmetic only."""
+    """The English subtitle as palette indices (numpy array, 0 = transparent), from JP_SUB_PIC."""
     import numpy as np
-    H, (sn, sd), S = JP_SUB['h'], JP_SUB['slant'], JP_SUB_AA; gs = []
-    for c in JP_SUB['text']:
-        rows = JP_SUB_GLYPHS[c]; fixed = [r for r in rows if r[0] != 'x']; xs = [i for i, r in enumerate(rows) if r[0] == 'x']
-        extra = H - len(fixed); out = []
-        for i, r in enumerate(rows):
-            if r[0] == 'x': k = xs.index(i); out += [r[1:]] * (extra // len(xs) + (k < extra % len(xs)))
-            else: out.append(r)
-        assert len(out) == H, 'subtitle glyph height'
-        gs.append(np.array([[ch == '#' for ch in r] for r in out]))
-    W = sum(g.shape[1] for g in gs) + JP_SUB['gap'] * (len(gs) - 1)
-    m = np.zeros((H, W), bool); x = 0
-    for g in gs: m[:, x:x + g.shape[1]] |= g; x += g.shape[1] + JP_SUB['gap']
-    big0 = np.kron(m, np.ones((S, S), bool)); H0, H = H, JP_SUB['size']   # scaled to H rows by nearest sub-pixel
-    Wp = (W * S * H + H0 // 2) // H0; ri = [min((2 * i + 1) * H0 // (2 * H), H0 * S - 1) for i in range(H * S)]
-    ci = [min((2 * j + 1) * H0 // (2 * H), W * S - 1) for j in range(Wp)]; W = -(-Wp // S)
-    big = np.zeros((H * S, W * S), bool); big[:, :Wp] = big0[ri][:, ci]; Wb = W * S + (H * S * sd) // sn + S
-    Wb += -Wb % S; sl = np.zeros((H * S, Wb), bool)
-    for r in range(H * S):
-        d = ((H * S - 1 - r) * sd * 2 + sn) // (2 * sn)          # 1 px right per sn / sd rows, rounded
-        sl[r, d:d + W * S] = big[r]
-    cov = sl.reshape(H, S, Wb // S, S).sum((1, 3))                 # ink sub-pixels per pixel, 0 .. S * S
-    cov = np.pad(cov, ((1, 5), (1, 5)))
-    I = JP_SUB_INK; t = JP_SUB_COVER; fill = cov >= t[0]
-    def grow(a):
-        o = a.copy()
-        for dy in (-1, 0, 1):
-            for dx in (-1, 0, 1): o |= np.roll(np.roll(a, dy, 0), dx, 1)
-        return o
-    ol = grow(fill); pic = np.zeros(cov.shape, np.uint8)
-    sh = lambda a, d: np.roll(np.roll(a, d, 0), d, 1)
-    shade = (sh(ol, 1) | sh(ol, 2)) & ~ol                      # one shadow block, 2 px down-right (as the katakana's)
-    # pockets the outlines close off between letters (not reachable from the picture's edge past the outline) are
-    # filled with the shadow, so no stray background bits sit between letters
-    out = np.zeros(ol.shape, bool); out[0, :] = out[-1, :] = True; out[:, 0] = out[:, -1] = True; out &= ~ol
-    while True:
-        grown = out | ((np.roll(out, 1, 0) | np.roll(out, -1, 0) | np.roll(out, 1, 1) | np.roll(out, -1, 1)) & ~ol)
-        if (grown == out).all(): break
-        out = grown
-    shade |= ~out & ~ol; dark = shade.copy(); dark[(JP_SUB['dark'] * H + H0 // 2) // H0:] = False   # dark in the upper rows, light below
-    pic[shade] = I['shadow2']; pic[dark] = I['shadow1']; pic[ol] = I['outline']
-    pic[fill] = I['edge']; pic[cov >= t[1]] = I['left']; pic[cov >= t[2]] = I['bottom']; pic[cov >= t[3]] = I['fill']
-    ys, xs_ = np.nonzero(pic); return pic[:ys.max() + 1, :xs_.max() + 1]
+    assert len({len(r) for r in JP_SUB_PIC}) == 1, 'subtitle rows'
+    ix = {c: (JP_SUB_INK[k] if k else 0) for c, k in JP_SUB_KEY.items()}
+    return np.array([[ix[c] for c in r] for r in JP_SUB_PIC], np.uint8)
 
 def jp_sub_slots(us, jc, others, logo):
     """Tile numbers for the English subtitle: the katakana subtitle's own tiles (frame 0 of the logo set, used by no
-    other frame), then the last tiles of their VRAM page that are blank on both discs and used by no sprite set."""
+    other frame), then the last tiles of their VRAM page that are blank on both discs and used by no sprite set. Not the
+    page's last column or row of tiles: the game draws a sprite tile there without its last pixel column (row)."""
     old = sorted(set(logo[0])); P, t0 = 0x102, 8 * 256
     assert not set(old) & {t for f in logo[1:] for t in f} and len({t // 256 for t in old}) == 1, 'subtitle tiles'
     used = set(others) | {t for f in logo for t in f}; pg = old[0] // 256
     free = [t for t in range(pg * 256 + 255, pg * 256 - 1, -1) if t not in used
             and not any(psx_tile(us[P], t - t0)) and not any(psx_tile(jc[P], t - t0))]
-    return old + free
+    return [t for t in old + free if t & 15 != 15 and t >> 4 & 15 != 15]
 
 def jp_sub_block(blk, base, c102, slots, pal):
     """The logo set's frame block (`blk`: its frame table, then the pieces) with frame 0 = the English subtitle: its
@@ -7940,7 +7916,9 @@ JP_MOVIE_TABLE = 0x80137904                     # JP EXE: the movie table (ROCKB
 # track 3 with a size reaching the end of track 4 (the US code's end position = LBA + size / 2352 - 75). The credits
 # follow the JP disc: ENDING.PAC's voice-cast pages (a JP copy of the file, switched by its file-table entry) and the
 # page timing of the credits' page state (the JP disc's page constants in a copy of the US state function inside
-# DEMO.BIN, the credits' overlay; a row switches the state table's entry).
+# DEMO.BIN, the credits' overlay; a row switches the state table's entry). The text follows the JP Saturn disc: its
+# corrected lines (every frame of the set that differs from the JP PSX's, the same pieces after a 32-bit swap) and
+# its page grouping and line positions (2NDREAD.PRG holds the same tables, without the JP PSX's padding).
 JP_FILETAB = 0x80136F84                         # JP EXE: the file table (ROCKBC.STR inserted as #8)
 JP_BNW_FILE = 139                               # JP file table: BNW.DA (CD track 2); #140 = STAFROLL.DA (track 3)
 PSX_CRED_STATES, JP_CRED_STATES = 0x8015090C, 0x8014FD7C   # the credits' state tables (dispatcher US 0x80121CD4)
@@ -7958,6 +7936,8 @@ JP_CDRAW_FP = 'c4231dedccc1'                    # the JP drawer's constants (pos
 JP_CRED_FP = 'bfcea1c6aceb'                     # the JP disc's page constants (position, word) in that function
 JP_CAST_FRAMES = range(0x3E, 0x47)              # ENDING.PAC chunk 5 (sets 0xA3-0xA6): the voice cast's pages
 JP_CAST_FP = '5c1ffe9173d4'
+JP_SAT_CRED_FP = 'fbfa0e724ff8'                         # the JP Saturn's credit lines that differ from the JP PSX's
+JP_SAT_CTAB_FP = '6d7fa143ebea'                         # the JP Saturn's page and line-position bytes that differ
 JP_END_ROWS = 3                                 # boot_labo rows: ENDING.PAC, END1.DA's entry, the page state
 # Step 5: the pause menu's weapon names. Every stage PAC's name sprites (sets 0x0D-0x11) hold ROCK BUSTER and ROCK BALL
 # (the frames the JP disc shows) as well as the US disc's MEGA BUSTER / MEGA BALL; four animation steps of the EXE pick
@@ -8246,11 +8226,12 @@ def _jp_exe_words(jp):
     exe = RawTrack(jp).file('SLPS_006.30'); t0 = struct.unpack_from('<I', exe, 0x18)[0]
     return lambda a, n: list(struct.unpack_from(f'<{n}I', exe, 0x800 + a - t0))
 
-def jp_cred_words(disc, jp, at):
+def jp_cred_words(disc, jp, at, jp_sat):
     """Step 4: the credits' page state with the JP disc's page timing, for RAM address `at` (inside DEMO.BIN): the US
     function's words with the JP function's page constants (its `ori rt, zero, n` / `sltiu` words that differ, the
     first page's time, the portrait pages, the last pages); every other differing word is an address of the JP
-    build (kept US). Jumps inside the function are moved to the copy. Returns the words."""
+    build (kept US). Jumps inside the function are moved to the copy. Returns the words (with the page drawer's;
+    `jp_sat` = the JP Saturn disc's Track 1, for its page tables)."""
     jw = _jp_exe_words(jp)
     ut = disc.exe_words(PSX_CRED_STATES, PSX_CRED_PAGES + 2); jt = jw(JP_CRED_STATES, PSX_CRED_PAGES + 2)
     a, b = ut[PSX_CRED_PAGES:PSX_CRED_PAGES + 2]; ja, jb = jt[PSX_CRED_PAGES:PSX_CRED_PAGES + 2]
@@ -8270,13 +8251,14 @@ def jp_cred_words(disc, jp, at):
     assert len(jal) == 2 and all(j[k] >> 26 == 3 for k in jal), 'credits page drawer calls'
     jfn = tgt(j[jal[0]]); dw = at + 4 * JP_CRED_FW
     for k in jal: out[k] = 3 << 26 | dw >> 2 & 0x3FFFFFF
-    return out + jp_cdraw_words(disc, jp, jfn, dw, dw + 4 * JP_CDRAW_W)
+    return out + jp_cdraw_words(disc, jp, jfn, dw, dw + 4 * JP_CDRAW_W, jp_sat)
 
-def jp_cdraw_words(disc, jp, jfn, at, tab_at):
+def jp_cdraw_words(disc, jp, jfn, at, tab_at, jp_sat):
     """Step 4: the credits' page drawer (DEMO.BIN, US PSX_CDRAW_FN; the JP disc's at `jfn`) for RAM address `at`,
     reading the JP disc's page and line-position tables, copied to `tab_at`; then those tables' words. The page state
     asks only for its text modes (3, 4), so the copy jumps straight to their code; its other modes are not reached.
-    The JP drawer is the US one with the JP table addresses (checked), so the JP pages draw as on the JP disc."""
+    The JP drawer is the US one with the JP table addresses (checked), so the JP pages draw as on the JP disc; the
+    tables then take the JP Saturn's page grouping and line positions (jp_sat_ctab)."""
     ud = disc.read(disc.file_entry(PSX_DEMO_FILE)[0], 4 * JP_CDRAW_W, PSX_CDRAW_FN - Psx.OVL_BASE)
     jd = RawTrack(jp).file('OVL/DEMO.BIN')
     u = list(struct.unpack('<%dI' % JP_CDRAW_W, ud)); j = list(struct.unpack_from('<%dI' % JP_CDRAW_W, jd, jfn - Psx.OVL_BASE))
@@ -8289,6 +8271,7 @@ def jp_cdraw_words(disc, jp, jfn, at, tab_at):
     last = max(jd[jp_pages - Psx.OVL_BASE:jp_pages - Psx.OVL_BASE + 2 * 24])   # the last frame a page shows
     tab = jd[jp_pages - Psx.OVL_BASE:jp_y0 + last + 1 - Psx.OVL_BASE]
     assert len(tab) == jp_y0 + last + 1 - jp_pages <= 4 * JP_CTAB_W and fp(tab) == JP_CTAB_FP, 'JP credits tables'
+    tab = jp_sat_ctab(tab, jp_y0 - jp_pages, last, jp_sat)
     tab = tab + bytes(4 * JP_CTAB_W - len(tab))
     jr = [k for k, x in enumerate(u) if x == m_r(2, 0, 0, 0, 8)]
     assert len(jr) == 1 and u[jr[0] - 5] == m_r(0, 3, 2, 2, 0), 'credits drawer dispatch'
@@ -8309,10 +8292,26 @@ def jp_cdraw_words(disc, jp, jfn, at, tab_at):
     out[jr[0] - 5] = 2 << 26 | (at + c3 - PSX_CDRAW_FN) >> 2 & 0x3FFFFFF; out[jr[0] - 4] = 0
     return out + list(struct.unpack('<%dI' % JP_CTAB_W, tab))
 
-def jp_ending_pac(pac, jp):
+def jp_sat_ctab(tab, y_at, last, jp_sat):
+    """Step 4: the JP PSX credits' tables `tab` (page pairs: first / last frame; padding; then frame f's line
+    position at y_at + f) with the JP Saturn's page pairs and line positions. 2NDREAD.PRG holds the same pairs with
+    the line positions right after them (no padding), for the same frames; the differing bytes are checked."""
+    np_ = next(k for k in range(0, len(tab), 2) if tab[k] == tab[k + 1] == last) + 2   # the pairs end with (last, last)
+    f1 = next(f for f in range(last + 1) if y_at + f >= np_ and tab[y_at + f])   # the first frame with a line position
+    sd = RawSatTrack(jp_sat).file('2NDREAD.PRG')
+    s0 = sd.find(tab[:16]); assert s0 > 0 and sd.find(tab[:16], s0 + 1) < 0, 'JP Saturn credits tables'
+    sp = sd[s0:s0 + np_]; sy = sd[s0 + np_:s0 + np_ + last + 1 - f1]
+    assert sp[-2:] == tab[np_ - 2:np_] and len(sy) == last + 1 - f1, 'JP Saturn credits tables'
+    out = bytearray(tab); out[:np_] = sp; out[y_at + f1:y_at + last + 1] = sy
+    took = tuple((k, out[k]) for k in range(len(tab)) if out[k] != tab[k])
+    assert fp(took) == JP_SAT_CTAB_FP, 'JP Saturn credits tables'
+    return bytes(out)
+
+def jp_ending_pac(pac, jp, jp_sat):
     """Step 4: the JP copy of ENDING.PAC: the build's file (`pac`, with the credits hint) with the JP disc's voice-cast
-    pages (JP_CAST_FRAMES of chunk 5; their pieces appended, the frame entries repointed). Every other chunk is the
-    same on both discs."""
+    pages (JP_CAST_FRAMES of chunk 5; their pieces appended, the frame entries repointed), then every frame the JP
+    Saturn disc (`jp_sat`) has differently (its corrected lines: Saturn pieces = the PSX's after a 32-bit swap; only
+    the frames the JP PSX has). Every other chunk is the same on both PSX discs."""
     ent = [(t, b) for t, o, b in unpac_bytes(pac)]; d = dict(ent)
     jd = {t: b for t, o, b in unpac_bytes(RawTrack(jp).file('STDATA/ENDING.PAC'))}
     od = {t: b for t, o, b in unpac_bytes(_file(os.path.join(PSX_FILES, 'STDATA', 'ENDING.PAC')))}
@@ -8322,9 +8321,20 @@ def jp_ending_pac(pac, jp):
         cnt, po = struct.unpack_from('<HH', c, fo + 4 * f); return bytes(c[fo + po:fo + po + 4 * cnt])
     jf = [raw(jd[5], f) for f in JP_CAST_FRAMES]
     assert fp(tuple(jf)) == JP_CAST_FP, 'JP voice-cast pages'
+    sd = {t: b for t, o, b in unpac_bytes(RawSatTrack(jp_sat).file('ENDING.PAC'))}
+    so = struct.unpack_from('>I', sd[6], 4 * M8C_SET)[0]
+    def sraw(f):
+        po, cnt = struct.unpack_from('>HH', sd[5], so + 4 * f); r = sd[5][so + po:so + po + 4 * cnt]
+        return b''.join(r[i:i + 4][::-1] for i in range(0, len(r), 4))
+    nj = struct.unpack_from('<HH', jd[5], struct.unpack_from('<I', jd[6], 4 * M8C_SET)[0])[1] // 4
+    fr = dict(zip(JP_CAST_FRAMES, jf)); sat = []
+    for f in range(nj):
+        r = sraw(f); j = fr[f] if f in fr else raw(jd[5], f)
+        if r != j: fr[f] = r; sat.append((f, r))
+    assert fp(tuple(sat)) == JP_SAT_CRED_FP, 'JP Saturn credit lines'
     c5 = bytearray(d[5])
     while len(c5) % 4: c5.append(0)
-    for f, r in zip(JP_CAST_FRAMES, jf):
+    for f, r in sorted(fr.items()):
         if r == raw(c5, f): continue
         at = len(c5); c5 += r; assert at - fo < 0x10000
         struct.pack_into('<HH', c5, fo + 4 * f, len(r) // 4, at - fo)
@@ -8359,25 +8369,26 @@ def jp_end_rows(disc, jp, pac_at, pac_len, cred_at):
             PSX_CRED_STATES + 4 * PSX_CRED_PAGES, ut[PSX_CRED_PAGES], ut[PSX_CRED_PAGES + 1], cred_at, ut[PSX_CRED_PAGES + 1]]
 
 # ----------------------------------------------------------------- movie subtitles (README items 15-16)
-# English subtitles for the Japanese audio of the story movies ROCK8_1 / ROCK8_2 (with the JP discs; drawn with
+# English subtitles for the Japanese audio of the story movies ROCK8_1-4 (with the JP discs; drawn with
 # JAPANESE and CUSTOMIZE MODE's SUBTITLES ON). Hooks in the movie player (EXE): the movie id at its setup call, the
 # frame number (STR header) at the frame's first DecDCTout, and each decoded 24-bit strip just before LoadImage gets the
 # card's pixels. The code and its data (cards, glyphs) sit past the EXE image (SUB_BASE); the EXE grows to cover them
 # and moves to the free sectors (its ISO record repointed). The cards are our own English; the letters are DejaVu Sans
 # Bold (free license, licenses\DejaVu-fonts.txt in the bundle) drawn at 4 x and averaged down, with a round outline,
-# stored as coverage bytes (SUB_GLYPHS).
+# stored as coverage bytes (SUB_GLYPHS; packed for the console by sub_pack).
 SUB_C = r'''/* Movie subtitles: a proportional font with smooth edges and an outline, blended into each decoded 24-bit
    strip before it is uploaded. */
 typedef unsigned char u8; typedef signed char s8; typedef unsigned short u16; typedef unsigned int u32;
 
 struct sub_card { u16 movie, start, end, text; };
 struct sub_glyph { u8 w, h; s8 xo, yo; u8 adv4, pad; u16 data; };   /* the outline box (the letter + 2 px around): data =
-    one byte a pixel, high nibble letter cover, low nibble total cover (letter + outline) */
+    a 4-bit code a pixel, high nibble first: 0-14 = sub_gval[code] (0 = empty), 15 = the pixel's byte follows; a pixel's
+    byte: high nibble letter cover, low nibble total cover (letter + outline) */
 extern const struct sub_card sub_cards[];
 extern const u16 sub_ncards;
 extern const u8 sub_text[];          /* glyph numbers; 0xFE = next line, 0xFF = end */
 extern const struct sub_glyph sub_glyphs[];
-extern const u8 sub_gdat[];
+extern const u8 sub_gdat[], sub_gval[];
 extern u8 sub_buf[];                 /* SUB_ROWS x SUB_W bytes: high nibble = white, low nibble = total cover */
 
 int  movie_setup(int, int);          /* the player's table lookup and setup */
@@ -8405,21 +8416,25 @@ static void render(int k)
     for (i = 0; t[i] != 0xFF; i++) if (t[i] == 0xFE) nl++;
     line = nl == 1 ? 1 : 0;
     while (1) {                                   /* each letter's two covers merged by their maximum, nibble by nibble */
-        int x4 = 0, top = SUB_PAD + line * SUB_LH;
+        int x4 = 0, top = SUB_TOP + line * SUB_LH;
         for (n = 0; t[n] < 0xFE; n++) x4 += sub_glyphs[t[n]].adv4;
         x4 = SUB_W * 2 - (x4 >> 1);
         for (i = 0; i < n; i++) {
             const struct sub_glyph *g = &sub_glyphs[t[i]];
             const u8 *src = sub_gdat + g->data;
-            int gx = ((x4 + 2) >> 2) + g->xo, gy = top + g->yo, r, c;
+            int gx = ((x4 + 2) >> 2) + g->xo, gy = top + g->yo, r, c, half = 0;
             if (g->w) {
                 if (gx < x0) x0 = gx;
                 if (gx + g->w > x1) x1 = gx + g->w;
                 for (r = 0; r < g->h; r++) {
                     u8 *d = sub_buf + (gy + r) * SUB_W + gx;
-                    for (c = 0; c < g->w; c++, src++) {
-                        int v = *src, o;
+                    for (c = 0; c < g->w; c++) {
+                        int v = half ? *src++ & 15 : *src >> 4, o;
+                        half ^= 1;
                         if (!v) continue;
+                        if (v < 15) v = sub_gval[v];
+                        else if (half) { v = (src[0] & 15) << 4 | src[1] >> 4; src++; }
+                        else v = *src++;
                         o = d[c];
                         if (o == 0) { d[c] = v; continue; }
                         if ((v & 0xF0) < (o & 0xF0)) v = (v & 15) | (o & 0xF0);
@@ -8483,18 +8498,19 @@ SUB_CALLS = {0x800FD4A0: ('sub_movie_hook', SUB_MOVIE_SETUP), 0x800FDAA8: ('sub_
              0x800FDB6C: ('sub_strip_hook', SUB_LOAD_IMAGE)}   # call site: (hook, the call it replaces)
 SUB_HDR, SUB_MODE24 = 0x801555EC, 0x80155608   # the player's current STR header pointer, its 24-bit flag
 SUB_LH = 16                      # line pitch
-SUB_PAD = 2                      # rows / columns kept free for the outline
-SUB_ROWS = SUB_PAD * 2 + 2 * SUB_LH   # 36: the sheet's rows
+SUB_PAD = 2                      # columns kept free for the outline
+SUB_TOP = -1                     # the upper line box's top row in the sheet (no letter reaches a box's first row)
+SUB_ROWS = 2 * SUB_LH            # 32: the sheet's rows
 SUB_W = 288                      # the sheet's width (a multiple of the 16-px strips; 16 px from each picture edge)
 SUB_X0 = (320 - SUB_W) // 2      # 16: its left edge on the picture
-SUB_Y0 = 191                     # its top row on the 240-line picture (the lower line's descenders end at row 226)
-SUB_BUF = 0x801D8000 - SUB_ROWS * SUB_W   # 0x801D5780: the sheet, at the top of the free block below the overlays
+SUB_Y0 = 194                     # its top row on the 240-line picture (the lower line's descenders end at row 225)
+SUB_BUF = 0x801D8000 - SUB_ROWS * SUB_W   # 0x801D5C00: the sheet, at the top of the free block below the overlays
 SUB_LIMIT = SUB_BUF              # code + data end below it
 SUB_MOVIE_ID = {'ROCK8_0': 3, 'ROCK8_1': 4, 'ROCK8_2': 5, 'ROCK8_3': 6, 'ROCK8_4': 7}   # the player's movie ids
 
 SUB_CARDS = (                    # (movie, first frame, last frame, English; " | " = the line break)
     ('ROCK8_1', 1464, 1494, "Rockman! Today I'll settle | this for good!"),
-    ('ROCK8_1', 1497, 1531, "Let's stop fighting like this, Forte!"),
+    ('ROCK8_1', 1503, 1531, "Let's stop fighting like this, Forte!"),
     ('ROCK8_1', 1534, 1561, 'I have no reason to fight you!'),
     ('ROCK8_1', 1564, 1579, 'Shut up!'),
     ('ROCK8_1', 1659, 1671, 'Rockman!'),
@@ -8505,12 +8521,12 @@ SUB_CARDS = (                    # (movie, first frame, last frame, English; " |
     ('ROCK8_1', 1801, 1835, 'Forte, our fight will have to wait!'),
     ('ROCK8_1', 1978, 2009, "I'll pay you back for this."),
     ('ROCK8_1', 2012, 2036, "This isn't over!"),
-    ('ROCK8_1', 2070, 2110, 'Doctor, | what in the world happened?'),
+    ('ROCK8_1', 2070, 2110, 'Doctor, what in the world happened?'),
     ('ROCK8_1', 2125, 2169, 'A little while ago, | a meteorite fell to Earth.'),
     ('ROCK8_1', 2182, 2207, "Here's the footage of that moment."),
     ('ROCK8_1', 2210, 2267, 'There are intense energy readings | coming from it.'),
     ('ROCK8_1', 2270, 2308, 'Something about this | gives me a bad feeling.'),
-    ('ROCK8_1', 2311, 2358, "Understood. I'll hurry over | and investigate."),
+    ('ROCK8_1', 2318, 2358, "Understood. I'll hurry over | and investigate."),
     ('ROCK8_1', 2361, 2407, 'Right. If possible, | bring that meteorite back.'),
     ('ROCK8_1', 2410, 2422, 'Okay!'),
     ('ROCK8_2', 11, 41, 'Doctor, how are the repairs going?'),
@@ -8525,17 +8541,79 @@ SUB_CARDS = (                    # (movie, first frame, last frame, English; " |
     ('ROCK8_2', 516, 535, 'We must retrieve it quickly!'),
     ('ROCK8_2', 542, 583, 'But where could Wily possibly be?'),
     ('ROCK8_2', 586, 665, "Hmm… perhaps there's still | another energy reading out there."),
-    ('ROCK8_2', 668, 700, "Let's retrace it | in the radar room."),
+    ('ROCK8_2', 668, 700, "Let's retrace it in the radar room."),
     ('ROCK8_2', 703, 744, "There's a chance | Wily still has an energy source."),
     ('ROCK8_2', 1567, 1608, "Still… it's still alive!"),
     ('ROCK8_2', 1773, 1785, 'What the…?!'),
     ('ROCK8_2', 1786, 1806, 'Rockman! Hurry after it!'),
     ('ROCK8_2', 1809, 1865, 'Until we know what that robot is, | leaving it alone is dangerous!'),
     ('ROCK8_2', 1868, 1886, "Right! Let's go, Rush!"),
+    ('ROCK8_3', 93, 116, 'There it is!'),
+    ('ROCK8_3', 197, 213, 'I can see it!'),
+    ('ROCK8_3', 390, 404, 'Rush!'),
+    ('ROCK8_3', 539, 554, 'Rush!'),
+    ('ROCK8_3', 643, 658, 'Rush!'),
+    ('ROCK8_3', 687, 723, 'Well done making it this far, | Rockman.'),
+    ('ROCK8_3', 735, 796, 'But sadly, it seems this is goodbye.'),
+    ('ROCK8_3', 799, 870, 'Oh well, celebrate my conquest | of Earth from the afterlife.'),
+    ('ROCK8_3', 873, 894, 'Farewell!'),
+    ('ROCK8_3', 1248, 1264, 'Rush!'),
+    ('ROCK8_3', 1277, 1291, 'Rush…'),
+    ('ROCK8_3', 1334, 1350, 'Are you all right?'),
+    ('ROCK8_3', 1363, 1378, "You're…!"),
+    ('ROCK8_3', 1389, 1411, 'My name is Duo.'),
+    ('ROCK8_3', 1426, 1498, 'I was born to eradicate | evil energy from this universe.'),
+    ('ROCK8_3', 1638, 1650, 'Here it comes.'),
+    ('ROCK8_3', 2152, 2195, "Duo! That's the same | thing I saw before…"),
+    ('ROCK8_3', 2198, 2263, 'Yes. In the words of this planet, | it\'s called "evil energy."'),
+    ('ROCK8_3', 2281, 2304, "What I've discovered so far"),
+    ('ROCK8_3', 2307, 2371, 'is that whoever took the core | of this energy has a truly evil heart.'),
+    ('ROCK8_3', 2392, 2437, 'It feeds on evil hearts | and creates copies of itself.'),
+    ('ROCK8_3', 2449, 2491, "Now that it's this powerful | and has multiplied this much…"),
+    ('ROCK8_3', 2505, 2569, "If we don't stop it quickly, this planet | will end up covered in evil energy."),
+    ('ROCK8_3', 2633, 2694, "I sense the energy's presence | in that tower. However…"),
+    ('ROCK8_3', 2751, 2784, 'To get there, | we have to get past the barrier.'),
+    ('ROCK8_3', 2787, 2841, "I'll go on ahead and hunt down | the energy left on the surface."),
+    ('ROCK8_3', 2844, 2896, 'Meanwhile, destroy the source | of the energy supply on the surface.'),
+    ('ROCK8_3', 2899, 2950, "Got it. Let's go, Rush!"),
+    ('ROCK8_4', 469, 521, 'This is bad. | Evil energy is consuming him.'),
+    ('ROCK8_4', 524, 557, 'At this rate, Rockman will die.'),
+    ('ROCK8_4', 825, 891, "If your heart hasn't been stolen | by evil yet, this should save you."),
+    ('ROCK8_4', 1029, 1044, 'Rockman…'),
+    ('ROCK8_4', 1062, 1099, "I can see what's in your heart."),
+    ('ROCK8_4', 1763, 1826, "You've been working that hard | for justice all this time?"),
+    ('ROCK8_4', 1914, 1962, 'With you here, this planet is safe.'),
+    ('ROCK8_4', 2113, 2134, 'What happened, Rockman?!'),
+    ('ROCK8_4', 2137, 2155, "He's all right."),
+    ('ROCK8_4', 2158, 2184, 'He should regain | consciousness soon.'),
+    ('ROCK8_4', 2195, 2224, 'My job is done.'),
+    ('ROCK8_4', 2227, 2261, "We probably won't meet again."),
+    ('ROCK8_4', 2264, 2294, "I'm leaving Rockman to you."),
+    ('ROCK8_4', 2382, 2403, '…I forgot one thing.'),
+    ('ROCK8_4', 2413, 2425, 'Hm?'),
+    ('ROCK8_4', 2442, 2488, "I'm sorry, but I have a request."),
+    ('ROCK8_4', 2522, 2538, 'Rockman!'),
+    ('ROCK8_4', 2547, 2575, 'Wake up, Rockman!'),
+    ('ROCK8_4', 2627, 2648, 'Roll…'),
+    ('ROCK8_4', 2670, 2697, 'Rockman!'),
+    ('ROCK8_4', 2710, 2727, 'All right!'),
+    ('ROCK8_4', 2730, 2745, 'Yay!'),
+    ('ROCK8_4', 2772, 2789, "I'm alive…"),
+    ('ROCK8_4', 2799, 2862, "That's right. Duo saved you."),
+    ('ROCK8_4', 2886, 2901, 'Duo…'),
+    ('ROCK8_4', 2979, 3017, "Duo? He's already gone."),
+    ('ROCK8_4', 3034, 3052, 'Blues!'),
+    ('ROCK8_4', 3055, 3112, 'Rockman, he asked me | to give you a message.'),
+    ('ROCK8_4', 3122, 3156, 'From Duo? What is it?'),
+    ('ROCK8_4', 3199, 3230, 'He said, "Thank you."'),
+    ('ROCK8_4', 3258, 3277, 'Duo…'),
+    ('ROCK8_4', 3347, 3361, 'Me too…'),
+    ('ROCK8_4', 3450, 3483, 'Thank you… Duo…'),
 )
 SUB_GLYPHS = {                   # char: (w, h, xo, yo, advance in quarter px, coverage bytes as hex)
     ' ': (0, 0, 0, 0, 18, ''),
     '!': (6, 13, 0, 2, 24, '010a0b0b0901061f8f8f1f05063fffff2f05063fffff2f05063fffff2f05062fffff1f05040fffef0f03020faf9f0f01051f4f4f0f04063fffff2f05063fffff2f05040f0f0f0f03000204040200'),
+    '"': (7, 7, 0, 2, 27, '060b0b0a0b0b040f6f6f0f7f4f0b0fbfbf0fff8f0c0fbfbf0fff8f0c0fbfbf0fff8f0c0d0f0f0f0f0f0901040402040300'),
     "'": (4, 7, 0, 2, 16, '060b0b060f6f6f0f0fbfbf0f0fbfbf0f0fbfbf0f0d0f0f0c01040401'),
     ',': (6, 7, -1, 9, 20, '00050b0b0b05000d5f8f5f0d000eafff9f0d000fbfff7f0c040fefdf1f06082fbf3f0b00040e0f0d0200'),
     '.': (5, 6, 0, 9, 20, '050b0b0b050d5f8f5f0d0eafff9f0d0eafff9f0d0b0f0f0f0a0104040401'),
@@ -8545,16 +8623,20 @@ SUB_GLYPHS = {                   # char: (w, h, xo, yo, advance in quarter px, c
     'D': (13, 13, -1, 2, 43, '00070b0b0b0b0a090500000000010f6f8f7f7f6f4f1f0d030000010fcfffffffffffef6f0e0300010fcfffbf4f6fcfffff5f0c00010fcfffaf0e0a0fcfffcf0f02010fcfffaf0d000c7fffff1f05010fcfffaf0d000a6fffff1f05010fcfffaf0d030e9fffef0f04010fcfffaf0f0f5fffff9f0e01010fcfffefbfdfffffcf1f0700010fcfffffffefcf7f1f0a0000000d0f0f0f0f0f0f0c0600000000010404040403010000000000'),
     'E': (11, 13, -1, 2, 36, '00070b0b0b0b0b0b0b0700010f6f8f8f8f8f8f6f0f00010fcfffffffffffcf0f01010fcfffbf4f4f4f3f0e00010fcfffaf0f0f0f0f0900010fcfffefbfbfbf6f0c00010fcfffffffffff8f0c00010fcfffaf0f0f0f0f0900010fcfffaf0f0f0f0f0c00010fcfffefbfbfbfaf0f03010fcfffffffffffef0f03000d0f0f0f0f0f0f0f0e010001040404040404040100'),
     'F': (11, 13, -1, 2, 36, '00070b0b0b0b0b0b0b0700010f6f8f8f8f8f8f6f0f00010fcfffffffffffcf0f01010fcfffbf4f4f4f3f0e00010fcfffaf0f0f0f0f0900010fcfffefbfbfbf6f0c00010fcfffffffffff8f0c00010fcfffaf0f0f0f0f0900010fcfffaf0e0404030000010fcfffaf0d0000000000010fcfffaf0d0000000000000d0f0f0f0b00000000000001040404010000000000'),
+    'G': (12, 13, -1, 2, 43, '000000040a0d0f0f0d0a05000000080f5f9fbfbf9f5f1f0700071fbfffffffffffff5f09010fafffff7f1f0f3f8f5f09062fffff8f0e0b0c0e0f0f08085fffff4f0c0f4f4f4f3f0d095fffff3f0c1fffffffbf0e073fffff5f0e1f8fcfffbf0e040fdfffcf1f0f0f9fffbf0e000c5fffffdf8f8fdfffbf0e00030e4fdfffffffffcf6f0e0000020b0f2f4f3f1f0f0c04000000000206070705020000'),
     'H': (12, 13, -1, 2, 44, '00070b0b0b0500060b0b0b06010f6f8f5f0d000f6f8f5f0e010fcfffaf0d000fbfffaf0e010fcfffaf0d000fbfffaf0e010fcfffaf0f0f0fbfffaf0e010fcfffefbfbfbfefffaf0e010fcfffffffffffffffaf0e010fcfffaf0f0f0fbfffaf0e010fcfffaf0e040fbfffaf0e010fcfffaf0d000fbfffaf0e010fcfffaf0d000fbfffaf0e000d0f0f0f0b000d0f0f0f0c000104040401000104040401'),
     'I': (6, 13, -1, 2, 19, '00070b0b0b05010f6f8f5f0d010fcfffaf0d010fcfffaf0d010fcfffaf0d010fcfffaf0d010fcfffaf0d010fcfffaf0d010fcfffaf0d010fcfffaf0d010fcfffaf0d000d0f0f0f0b000104040401'),
     'J': (7, 15, -2, 2, 19, '0000070b0b0b0500010f6f8f5f0d00010fcfffaf0d00010fcfffaf0d00010fcfffaf0d00010fcfffaf0d00010fcfffaf0d00010fcfffaf0d00010fcfffaf0d00010fcfffaf0d03080fdfff9f0d0e3f7fffff6f0b0fbfffffbf0f050e5f7f4f0f0800060b0b08030000'),
     'L': (11, 13, -1, 2, 33, '00070b0b0b050000000000010f6f8f5f0d0000000000010fcfffaf0d0000000000010fcfffaf0d0000000000010fcfffaf0d0000000000010fcfffaf0d0000000000010fcfffaf0d0000000000010fcfffaf0d0000000000010fcfffaf0f0f0f0f0c00010fcfffefbfbfbfaf0f03010fcfffffffffffef0f03000d0f0f0f0f0f0f0f0e010001040404040404040100'),
+    'M': (14, 13, -1, 2, 52, '00070b0b0b0a0200030b0b0b0b06010f6f8f8f3f0a000b4f8f8f6f0e010fcfffffbf0f040fcfffffbf0f010fcfffffff2f0e3fffffffbf0f010fcfffcfff8f0fafffcfffbf0f010fcfff8fdfef2fffcf9fffbf0f010fcfff8f7fffcfff6f9fffbf0f010fcfff8f1fffffef1f9fffbf0f010fcfff8f0f9fff8f0f9fffbf0f010fcfff8f0f1f4f1f0f9fffbf0f010fcfff8f0c0708060d9fffbf0f000d0f0f0f090000000a0f0f0f0c0001040403000000000003040401'),
+    'N': (12, 13, -1, 2, 44, '00070b0b0b0800050b0b0b06010f6f8f7f0f050d5f8f5f0e010fcfffff7f0d0d9fffaf0e010fcfffffef1f0f9fffaf0e010fcfffefff8f0f9fffaf0e010fcfff8fefef1f9fffaf0e010fcfff8f6fff9f9fffaf0e010fcfff8f0fdfffbfffaf0e010fcfff8f0f5fffffffaf0e010fcfff8f0e0fcfffffaf0e010fcfff8f0b0b5fffffaf0e000d0f0f0f09030f0f0f0f0c000104040300000204040401'),
     'O': (13, 13, -1, 2, 44, '000000050b0e0f0e0b0500000000000a1f6fafbfaf6f1f0b010000092fdfffffffffffdf2f0900020fbfffef4f0f4fefffbf0f02062fffff7f0d040c6fffff2f07085fffff3f0700073fffff5f09095fffff3f0700062fffff6f0a084fffff5f0900094fffff4f08040fefffbf0f0c0fafffef1f05000d6fffffbf8fbfffff7f0d0000030e6fdfffffffef6f0f04000000030c0f2f4f3f0f0d04000000000000030607070400000000'),
     'R': (12, 13, -1, 2, 40, '00070b0b0b0b0b0905000000010f6f8f8f8f7f5f1f0b0100010fcfffffffffffdf1f0700010fcfffbf4f7fffff7f0b00010fcfffaf0f0fefff8f0b00010fcfffbf4f7fffff3f0900010fcfffffffffff5f0f0200010fcfffcf8fdfffdf1f0500010fcfffaf0f2fffff7f0d00010fcfffaf0e0e9fffef1f06010fcfffaf0d082fffff7f0d000d0f0f0f0b010e0f0f0f0d000104040401000104040401'),
     'S': (11, 13, -1, 2, 37, '0000040b0e0f0e0c0a040000050f5fafbfaf8f4f0e00010e8fffffffffffcf0f01040fefff6f0f1f4f7f0f01041fffff6f0f0f0f0f0b00020fcfffffefbf7f1f0b00000a2fafffffffffdf1f0500090f0f1f4f9fffff5f09030f4f0f0f0f0fffff6f0a040fffdf9f8fbfffff2f07030fbfffffffffef6f0e02000a0f0f3f4f3f0f0d04000000010406070704000000'),
     'T': (13, 13, -2, 2, 35, '00080b0b0b0b0b0b0b0b0b0700020f7f8f8f8f8f8f8f8f6f0f00030fefffffffffffffffcf0f01020f4f4f4fdfffbf4f4f3f0e00000507080fcfffaf0e08070400000000010fcfffaf0e00000000000000010fcfffaf0e00000000000000010fcfffaf0e00000000000000010fcfffaf0e00000000000000010fcfffaf0e00000000000000010fcfffaf0e00000000000000000d0f0f0f0b0000000000000000010404040100000000'),
     'U': (12, 13, -1, 2, 42, '00070b0b0b0501090b0b0b02010f6f8f5f0d051f8f8f3f09010fcfffaf0d051fffff5f09010fcfffaf0d051fffff5f09010fcfffaf0d051fffff5f09010fcfffaf0d051fffff5f09010fcfffaf0d051fffff5f09010fcfffaf0e051fffff5f09000eafffcf0f0d4fffff4f08000b5fffffaf8fdfffdf0f0400030f7fefffffffcf3f0b000000050e1f3f4f2f0f0b0100000000010407070603000000'),
     'W': (17, 13, -1, 2, 57, '050b0b0b0600090b0b0b02030b0b0b08000c4f8f6f0f051f8f8f3f090a3f8f7f0f020a6fffef0f0c4fffff9f0d0e9fffaf0e00062fffff3f0f7fffffcf0f0fdfff7f0b00030fefff7f0fbfefafff1f2fffff3f0800000eafffaf0fefbf6fff4f5fffff0f0400000b6fffef3fff8f3fff8f9fffbf0f010000073fffff9fff4f0fefbfcfff8f0c000000040fefffefff1f0fbfffffff4f09000000000fbfffffcf0f0d7fffffff1f05000000000b7fffff9f0d084fffffcf0f0200000000070f0f0f0f08030f0f0f0f0c0000000000000304040300000204040401000000'),
+    'Y': (13, 13, -2, 2, 38, '010a0b0b0b0400010a0b0b0b04050f7f8f5f0e01092f8f8f3f0b010e7fffff3f0c0fcfffdf1f0600050fcfffcf0f6fffff4f0b0000000a3fffff8fefff9f0e02000000010e7fffffffdf1f060000000000050fcfffff4f0b000000000000000c8fffef0f03000000000000000b8fffef0f03000000000000000b8fffef0f03000000000000000b8fffef0f0300000000000000090f0f0f0e0100000000000000000304040100000000'),
     'a': (10, 11, -1, 4, 35, '00010406070706020000000d1f2f3f4f2f0f0900010fcfffffffffbf1f07010f7f5f4f5fdfff8f0c000e1f5f7f7fcfffbf0f061fdfffdfbfdfffbf0f0a6fffef0f0f9fffbf0f0a5fffff5f6fffffbf0f051fbfffffdfafffbf0f00090f3f3f0f0f0f0f0c00000307070403040401'),
     'b': (11, 14, -1, 1, 37, '0001040403000000000000010e0f0f0f070000000000020fefff5f090000000000020fefff5f0c0706020000020fefff5f1f3f2f0e0500020fefff9fefffff8f0f03020fefffff9fafffff4f0a020fefff8f0e0fcfff9f0d020fefff6f090dafffbf0e020fefff8f0e0fcfff9f0d020fefffff9fafffff4f0a020fefff9fefffff8f0f03010e0f0f0f1f3f2f0e05000001040403050706020000'),
     'c': (10, 11, -1, 4, 31, '0000000206070603000000010a0f2f3f2f0f0b00000c3fcfffffffbf0f01051fdfffef8f8faf0f01095fffff2f0d0d0f0e000a6fffef0f0300090500095fffff2f0d0d1f0f01051fdfffef8f9fbf0f01000c3fcfffffff9f0f0100010a0f2f3f2f0f080000000002060706020000'),
@@ -8564,6 +8646,7 @@ SUB_GLYPHS = {                   # char: (w, h, xo, yo, advance in quarter px, c
     'g': (11, 13, -1, 4, 37, '000001050706030404030000020d1f3f2f0f0f0f0f04000d5fefffff8fffff3f07051fefffcf8fdfffff3f07095fffff1f0e3fffff3f070a6fffef0f081fffff3f07084fffff3f0f5fffff3f07040fdfffefcfefffff3f07000b2fbfffdf5fffff3f07000c3f1f0f0f6fffff1f05000c8fefcfdfffff7f0e01000b3f9fbfbf9f3f0e04000002090d0f0f0d09020000'),
     'h': (11, 14, -1, 1, 37, '0001040403000000000000010e0f0f0f070000000000020fefff5f090000000000020fefff5f0c0706020000020fefff5f1f3f2f0f0500020fefff9fefffff8f0e01020fefffff9fbfffff1f05020fefff8f0f2fffff3f07020fefff6f0e1fffff4f07020fefff5f0e1fffff4f07020fefff5f0e1fffff4f07020fefff5f0e1fffff4f07010e0f0f0f090f0f0f0f050001040403000204040300'),
     'i': (6, 14, -1, 1, 18, '000104040300010e0f0f0f07020fefff5f09020fefff5f09020f3f4f1f09020fefff5f09020fefff5f09020fefff5f09020fefff5f09020fefff5f09020fefff5f09020fefff5f09010e0f0f0f07000104040300'),
+    'j': (7, 16, -2, 1, 18, '0000010404030000010e0f0f0f0700020fefff5f0900020fefff5f0900020f3f4f1f0900020fefff5f0900020fefff5f0900020fefff5f0900020fefff5f0900020fefff5f0900020fefff5f0900020fefff5f09050e0fefff5f080a5fdfffef1f050a5fbfaf3f0c00050f0f0e090100'),
     'k': (12, 14, -1, 1, 35, '000104040300000000000000010e0f0f0f07000000000000020fefff5f09000000000000020fefff5f09020404040100020fefff5f0d0f0f0f0f0b00020fefff5f0f8fffef3f0b00020fefff5f8fffdf2f0c0100020fefffdfffcf1f0b010000020fefffffff7f0f04000000020fefff9fffff6f0e030000020fefff5f5fffff6f0e0300020fefff5f0f5fffff6f0e01010e0f0f0f090e0f0f0f0e01000104040300010404040100'),
     'l': (6, 14, -1, 1, 18, '000104040300010e0f0f0f07020fefff5f09020fefff5f09020fefff5f09020fefff5f09020fefff5f09020fefff5f09020fefff5f09020fefff5f09020fefff5f09020fefff5f09010e0f0f0f07000104040300'),
     'm': (15, 11, -1, 4, 54, '000104040305070501030707030000010e0f0f0f1f3f1f0e0f3f3f0f0900030fefff9fefffef4fbfffffcf0f05030fefffef8fcfffffcf8fffff5f0a030fefff8f0f6fffff2f0fcfff8f0b030fefff6f0f5fffef0f0fbfff8f0c030fefff5f0f5fffef0f0fbfff8f0c030fefff5f0f5fffef0f0fbfff8f0c030fefff5f0f5fffef0f0fbfff8f0c010e0f0f0f0c0f0f0f0e0d0f0f0f09000104040300030404020104040300'),
@@ -8619,7 +8702,7 @@ def sub_render(text, gl, glyphs):
     hi = [[0] * SUB_W for _ in range(SUB_ROWS)]; o = [[0] * SUB_W for _ in range(SUB_ROWS)]
     lines = sub_wrap(text)
     for li, ln in enumerate(lines):
-        top = SUB_PAD + (li + (1 if len(lines) == 1 else 0)) * SUB_LH
+        top = SUB_TOP + (li + (1 if len(lines) == 1 else 0)) * SUB_LH
         gs = [glyphs[gl[c]] for c in ln]
         x4 = SUB_W * 2 - (sum(g[4] for g in gs) >> 1)
         for w, h, xo, yo, adv4, box in gs:
@@ -8633,11 +8716,24 @@ def sub_render(text, gl, glyphs):
             x4 += adv4
     return hi, o
 
+def sub_pack(boxes):
+    """The letters' coverage bytes packed for the console: ([packed bytes per box], the 15 values of codes 0-14).
+    One 4-bit code a pixel, high nibble first; code 0 = 0, 1-14 = the most frequent other values, 15 = the byte
+    follows as two more nibbles; every box starts on a byte."""
+    import collections
+    n = collections.Counter(b for box in boxes for b in box if b)
+    val = [0] + [v for v, _ in sorted(n.items(), key=lambda t: (-t[1], t[0]))[:14]]; val += [0] * (15 - len(val))
+    code = {v: i for i, v in reversed(list(enumerate(val)))}; out = []
+    for box in boxes:
+        nb = [x for b in box for x in ((code[b],) if b in code else (15, b >> 4, b & 15))]
+        nb += [0] * (len(nb) & 1); out.append(bytes(a << 4 | b for a, b in zip(nb[::2], nb[1::2])))
+    return out, val
+
 def sub_data_c(cards):
-    """C source of the subtitle data: cards, glyph-number text, the glyphs (4-bpp coverage)."""
-    gl, glyphs = sub_glyph_table(cards)
+    """C source of the subtitle data: cards, glyph-number text, the packed glyphs."""
+    gl, glyphs = sub_glyph_table(cards); packed, val = sub_pack([g[5] for g in glyphs])
     gdat = bytearray(); recs_g = []
-    for w, h, xo, yo, adv4, box in glyphs:
+    for (w, h, xo, yo, adv4, _), box in zip(glyphs, packed):
         recs_g.append((w, h, xo, yo, adv4, len(gdat))); gdat += box
     assert len(gdat) < 0x10000
     text = bytearray(); recs = []
@@ -8656,6 +8752,7 @@ def sub_data_c(cards):
          'const u16 sub_ncards = %d;' % len(recs),
          'const u8 sub_text[] = {%s};' % ','.join(map(str, text)),
          'const struct sub_glyph sub_glyphs[] = {%s};' % ','.join('{%d,%d,%d,%d,%d,0,%d}' % r for r in recs_g),
+         'const u8 sub_gval[15] = {%s};' % ','.join(map(str, val)),
          'const u8 sub_gdat[] = {%s};' % ','.join(map(str, gdat))]
     return '\n'.join(L) + '\n', dict(glyphs=len(glyphs), glyph_bytes=len(gdat), text=len(text), cards=len(recs))
 
@@ -8668,7 +8765,7 @@ def sub_blob(cards=SUB_CARDS, workdir=None):
     p1 = os.path.join(wd, 'mm8_subs_data.c'); open(p1, 'w').write(src)
     p2 = os.path.join(wd, 'mm8_subs.c')
     defs = dict(SUB_VER_ADDR=f'{MUS_DATA + MUS_V:#x}', SUB_ON_ADDR=f'{MUS_DATA + MUS_S:#x}', SUB_HDR=f'{SUB_HDR:#x}',
-                SUB_MODE24=f'{SUB_MODE24:#x}', SUB_W=SUB_W, SUB_ROWS=SUB_ROWS, SUB_PAD=SUB_PAD, SUB_LH=SUB_LH,
+                SUB_MODE24=f'{SUB_MODE24:#x}', SUB_W=SUB_W, SUB_ROWS=SUB_ROWS, SUB_TOP=SUB_TOP, SUB_LH=SUB_LH,
                 SUB_X0=SUB_X0, SUB_Y0=SUB_Y0)
     open(p2, 'w').write(''.join(f'#define {k} {v}\n' for k, v in defs.items()) + SUB_C)
     syms = dict(movie_setup=SUB_MOVIE_SETUP, dec_dct_out=SUB_DEC_DCT_OUT, load_image=SUB_LOAD_IMAGE, sub_buf=SUB_BUF)
@@ -8719,14 +8816,14 @@ def _check_subs(disc):
     assert sz == len(want) and disc.read(ext, sz) == want, 'subtitle EXE'
     return dict(subs_exe=(ext, sz))
 
-def patch_jp_ending(disc, lba, jp, m8k):
+def patch_jp_ending(disc, lba, jp, m8k, jp_sat):
     """Step 4: the JP copy of ENDING.PAC at `lba`, the credits' page state copy in DEMO.BIN and the three switch rows
     (after the movie rows)."""
     rl, ro, ext, sz = disc.iso_record('STDATA/ENDING.PAC')
-    pac = jp_ending_pac(disc.read(ext, sz), jp)
+    pac = jp_ending_pac(disc.read(ext, sz), jp, jp_sat)
     n = place_file(disc, lba, pac)
     d0 = disc.file_entry(PSX_DEMO_FILE)[0]
-    disc.write(d0, m8k['jcred_at'], struct.pack(f'<{JP_CRED_W}I', *jp_cred_words(disc, jp, m8k['jp_cred'])))
+    disc.write(d0, m8k['jcred_at'], struct.pack(f'<{JP_CRED_W}I', *jp_cred_words(disc, jp, m8k['jp_cred'], jp_sat)))
     words = jp_end_rows(disc, jp, lba, len(pac), m8k['jp_cred'])
     disc.write(d0, m8k['jsw_row'] + 20 * (2 + PSX_MOVIE_N), struct.pack(f'<{len(words)}I', *words))
     return dict(jp_ending=(lba, len(pac)), jp_end_sectors=n, jp_end_song=tuple(words[8:10]))
@@ -9449,14 +9546,106 @@ def cd_picture(kind):
     cl[cl == 0] = 0x8000                                                     # black stays opaque
     return idx, cl
 
+# ----------------------------------------------------------------- the CUSTOMIZE MODE window's SUBTITLES picture
+# One frame of a story movie, decoded from the user's US disc (the STR's MDEC bitstream, version 2), its left square
+# shrunk to the window (the integer Lanczos-3 filter); with SUBTITLES ON the same with that frame's subtitle, drawn with
+# the movie subtitles' own letters at the movie's size before the shrinking, so it keeps the movie's proportions.
+SUB_PIC = dict(movie='ROCK8_1', frame=1547, crop=(0, 0, 240), dy=6)   # crop: left, top, side; the subtitle is centered in it,
+                                       # dy rows below its place in the movie
+# MPEG-1's DCT coefficient codes (ISO/IEC 11172-2 table B.5c): (bits, first code, (run, level) of the codes from there
+# on); a sign bit follows each; 10 = end of block, 000001 = escape (6-bit run, 10-bit level)
+MDEC_AC = (
+    (2, 3, ((0, 1),)), (3, 3, ((1, 1),)), (4, 4, ((0, 2), (2, 1))), (5, 5, ((0, 3), (4, 1), (3, 1))),
+    (6, 4, ((7, 1), (6, 1), (1, 2), (5, 1))), (7, 4, ((2, 2), (9, 1), (0, 4), (8, 1))),
+    (8, 32, ((13, 1), (0, 6), (12, 1), (11, 1), (3, 2), (1, 3), (0, 5), (10, 1))),
+    (10, 8, ((16, 1), (5, 2), (0, 7), (2, 3), (1, 4), (15, 1), (14, 1), (4, 2))),
+    (12, 16, ((0, 11), (8, 2), (4, 3), (0, 10), (2, 4), (7, 2), (21, 1), (20, 1), (0, 9), (19, 1), (18, 1), (1, 5),
+              (3, 3), (0, 8), (6, 2), (17, 1))),
+    (13, 16, ((10, 2), (9, 2), (5, 3), (3, 4), (2, 5), (1, 7), (1, 6), (0, 15), (0, 14), (0, 13), (0, 12), (26, 1),
+              (25, 1), (24, 1), (23, 1), (22, 1))),
+    (14, 16, tuple((0, k) for k in range(31, 15, -1))),
+    (15, 16, tuple((0, k) for k in range(40, 31, -1)) + tuple((1, k) for k in range(14, 7, -1))),
+    (16, 16, ((1, 18), (1, 17), (1, 16), (1, 15), (6, 3), (16, 2), (15, 2), (14, 2), (13, 2), (12, 2), (11, 2), (31, 1),
+              (30, 1), (29, 1), (28, 1), (27, 1))))
+MDEC_Q = (2, 16, 19, 22, 26, 27, 29, 34, 16, 16, 22, 24, 27, 29, 34, 37, 19, 22, 26, 27, 29, 34, 34, 38,
+          22, 22, 26, 27, 29, 34, 37, 40, 22, 26, 27, 29, 32, 35, 40, 48, 26, 27, 29, 32, 35, 40, 48, 58,
+          26, 27, 29, 34, 38, 46, 56, 69, 27, 29, 35, 38, 46, 56, 69, 83)   # MPEG-1's intra matrix (rows), its DC 2
+
+def str_frame(path, frame):
+    """(width, height, bitstream) of one frame of an extracted STR (2048 bytes a sector; a video sector starts with the
+    32-byte header: magic 0x0160, type 0x8001, chunk, chunks, u32 frame, u32 bytes, width, height)."""
+    n = os.path.getsize(path) // 2048; got = {}; size = None
+    with open(path, 'rb') as f:
+        for s in range(max(0, (frame - 1) * 10 - 40), min(n, frame * 10 + 40)):   # ten sectors a frame, sound included
+            f.seek(s * 2048); b = f.read(2048); magic, typ, k, cnt, fr, ln, w, h = struct.unpack_from('<4H2I2H', b)
+            if (magic, typ, fr) == (0x0160, 0x8001, frame): got[k] = b[32:2048]; size = (cnt, ln, w, h)
+    assert size and sorted(got) == list(range(size[0])), ('movie frame', path, frame)
+    return size[2], size[3], b''.join(got[k] for k in range(size[0]))[:size[1]]
+
+def mdec_decode(w, h, data):
+    """A version-2 MDEC frame as (h, w, 3) 8-bit RGB, in integer arithmetic (every system gives the same picture)."""
+    import math, numpy as np
+    _, magic, qs, ver = struct.unpack_from('<4H', data)
+    assert magic == 0x3800 and ver == 2 and w % 16 == 0 and h % 16 == 0, ('movie frame format', hex(magic), ver)
+    tab = {(n, c0 + i): rl for n, c0, rls in MDEC_AC for i, rl in enumerate(rls)}
+    body = data[8:]; body += bytes(len(body) & 1); ws = struct.unpack(f'<{len(body) // 2}H', body)
+    bits = ''.join(f'{x:016b}' for x in ws); p = 0
+    zz = sorted(range(64), key=lambda i: (i // 8 + i % 8, i // 8 if (i // 8 + i % 8) & 1 else i % 8))
+    co = np.zeros((w * h // 256 * 6, 64), np.int64)
+    for blk in range(len(co)):
+        dc = int(bits[p:p + 10], 2); p += 10; co[blk, 0] = (dc - 1024 if dc & 512 else dc) * MDEC_Q[0]; k = 0
+        while True:
+            if bits[p:p + 2] == '10': p += 2; break
+            if bits[p:p + 6] == '000001':
+                run = int(bits[p + 6:p + 12], 2); lv = int(bits[p + 12:p + 22], 2); lv -= (lv & 512) << 1; p += 22
+            else:
+                n = 2
+                while (n, int(bits[p:p + n], 2)) not in tab:
+                    n += 1; assert n <= 16, 'movie frame code'
+                run, lv = tab[n, int(bits[p:p + n], 2)]; p += n
+                if bits[p] == '1': lv = -lv
+                p += 1
+            k += run + 1; assert k < 64, 'movie frame run'
+            co[blk, zz[k]] = (lv * MDEC_Q[zz[k]] * qs + 4) >> 3
+    C = np.array([[int(round((math.sqrt(0.125) if u == 0 else 0.5) * math.cos((2 * x + 1) * u * math.pi / 16) * 8192))
+                   for u in range(8)] for x in range(8)], np.int64)
+    px = np.einsum('xu,nuv,yv->nxy', C, co.reshape(-1, 8, 8), C); px = (px + (1 << 25)) >> 26
+    mb = px.reshape(-1, 6, 8, 8); out = np.zeros((h, w, 3), np.int64)       # macroblocks: down each column; Cr, Cb, 4 Y
+    for m, (cr, cb, y0, y1, y2, y3) in enumerate(mb):
+        Y = np.block([[y0, y1], [y2, y3]]) + 128; R, B = (c.repeat(2, 0).repeat(2, 1) for c in (cr, cb))
+        x_, y_ = m // (h // 16) * 16, m % (h // 16) * 16
+        out[y_:y_ + 16, x_:x_ + 16] = np.stack([Y + ((22970 * R + 8192) >> 14), Y - ((5638 * B + 11700 * R + 8192) >> 14),
+                                                Y + ((29032 * B + 8192) >> 14)], -1)
+    return np.clip(out, 0, 255)
+
 @_memo
+def boot_sub_pics():
+    """SUBTITLES' pictures: (OFF, ON) = (size, size) 15-bit colors (bit 15 clear), and the rows (first, last + 1) in which
+    they differ."""
+    import numpy as np
+    S = SUB_PIC; x0, y0, n = S['crop']; size = ENE_PIC['size']
+    img = mdec_decode(*str_frame(os.path.join(PSX_FILES, 'MOVIE', S['movie'] + '.STR'), S['frame']))
+    text = [c[3] for c in SUB_CARDS if c[0] == S['movie'] and c[1] <= S['frame'] <= c[2]]; assert len(text) == 1, 'subtitle'
+    hi, cov = (np.array(a, np.int64)[..., None] for a in sub_render(text[0], *sub_glyph_table(SUB_CARDS)))
+    cols = np.nonzero(cov.any((0, 2)))[0]; a, b = int(cols[0]), int(cols[-1]) + 1; assert b - a <= n - 4, 'subtitle too wide'
+    on = img.copy(); xs = x0 + (n - (b - a)) // 2; ys = SUB_Y0 + S['dy']; hi, cov = hi[:, a:b], cov[:, a:b]
+    r = on[ys:ys + SUB_ROWS, xs:xs + b - a]; r[:] = (r * (15 - cov) + 255 * hi + 7) // 15   # as the console draws it
+    W = _lanczos(n, size); one = 1 << 14; out = []
+    for im in (img, on):
+        t = np.einsum('pj,ojc->opc', W, np.einsum('oi,ijc->ojc', W, im[y0:y0 + n, x0:x0 + n]))
+        c5 = (np.clip((t + one * one // 2) // (one * one), 0, 255) * 31 + 127) // 255
+        out.append((c5[..., 0] | c5[..., 1] << 5 | c5[..., 2] << 10).astype(np.int64))
+    d = np.nonzero((out[0] != out[1]).any(1))[0]
+    return out[0], out[1], (int(d[0]), int(d[-1]) + 1)
+
 @_memo
 def boot_data(jp=None):
     """The boot data file (bytes) and its summary (the stamp reads v + RELEASE_VERSION); jp = the JP PSX Track 1 or None
     (without it VERSION shows ENGLISH and is locked, and only the US logo is in the data).
     Layout (little-endian): header u16 nload, nitem, npic, 0; u32 frames, load, item, piece, cd (offsets); then
     nload x (s16 x, y, w, h; u32 offset): images uploaded to VRAM (the last npic = the window's pictures, uploaded one at
-    a time: ENEMY LAYOUT's PSX then Saturn, left and right halves; MUSIC's CD, PSX then Saturn); nitem x (u16 first
+    a time: ENEMY LAYOUT's PSX then Saturn, left and right halves; MUSIC's CD, PSX then Saturn; VERSION's logos;
+    SUBTITLES' picture and, with the JP disc, the rows of it with the subtitle); nitem x (u16 first
     piece, count; s16 left arrow x, right arrow x, arrow y, 0): texts (MUSIC, PLAYSTATION, SATURN, PRESS START TO EXIT),
     then the version stamp (0, 0, x, y, width, 0; its picture at BOOT_VER's u, 6 rows), then item 13's ENEMY LAYOUT,
     PLAYSTATION, SATURN, then VERSION, ENGLISH, JAPANESE (JAPANESE without pieces when no JP disc), SUBTITLES, OFF, ON
@@ -9618,6 +9807,12 @@ def boot_data(jp=None):
         hw = ENE_PIC['size'] // 2
         for k in (0, 1):
             blobs.append(V['pic'][k] + (hw, lg.shape[0], [int(v) for v in lg[:, k * hw:(k + 1) * hw].flatten()])); npic += 1
+    off, on, (r0, r1) = boot_sub_pics()                                 # SUBTITLES: the movie picture (both halves), then
+    for k in (0, 1):                                                    # with the JP discs (ON) the rows its subtitle covers,
+        blobs.append(V['pic'][k] + (hw, ENE_PIC['size'], [int(v) for v in off[:, k * hw:(k + 1) * hw].flatten()])); npic += 1
+    for k in (0, 1) if jpp else ():                                     # uploaded over it
+        x, y = V['pic'][k]
+        blobs.append((x, y + r0, hw, r1 - r0, [int(v) for v in on[r0:r1, k * hw:(k + 1) * hw].flatten()])); npic += 1
     blobs += hblobs                                                     # each row's help text (M8K_BOOT_NHELP loads)
     cx, cy = V['cd_clut']                                               # the CD's CLUT rows overlap no picture
     assert not any(x < cx + 256 and cx < x + w and y < cy + 2 and cy < y + h for x, y, w, h, _ in blobs), 'CD CLUT'
@@ -9839,7 +10034,7 @@ void tk_frame(void)
    to VRAM x 640-1023, y 256-511 (unused before the title) and draws, back to front: the stage select's rays with
    their palette cycle, the selection box with the rows VERSION, SUBTITLES, MUSIC and ENEMY LAYOUT (a white small-font
    caption over each value; the highlighted value orange with blinking arrows), the window with the highlighted row's
-   picture (VERSION: that version's title logo; SUBTITLES: none; MUSIC: the spinning CD of the chosen version, its CLUTs
+   picture (VERSION: that version's title logo; SUBTITLES: a movie frame, with its subtitle when ON; MUSIC: the spinning CD of the chosen version, its CLUTs
    rewritten every @CD_STEP@ frames; ENEMY LAYOUT: that layout's scene), the help box with the highlighted row's help
    (uploaded with the row), PRESS START TO EXIT, the version stamp. The screen opens on VERSION.
    Up / Down: the row above / below, wrapping (sound @S_ROW@); Left / Right: the highlighted row's value (sound
@@ -9929,13 +10124,13 @@ static void b_draw(const BHdr *h, u32 ver, u32 sub, u32 sat, u32 ene, u32 row, u
   b_mode(TP(@PA_X@, @PA_Y@, 0, 0));
   b_sprt(@PV_SX@, @PV_SY@, 0, @PB_Y@ & 255, @PV_W@, @PV_H@, CLUT(@CLUT_X@ + 112, @CLUT_Y@ + 2)); /* its sprocket strips */
   b_mode(TP(@PB_X@, @PB_Y@, 0, 0));
-  if (row == 3 || row == 0) {             /* the window's picture: ENEMY LAYOUT's scene or VERSION's logo (15 bpp) */
+  if (row != 2) {                         /* the window's picture: ENEMY LAYOUT's scene, SUBTITLES' movie frame or VERSION's logo (15 bpp) */
     int y = @PV_SY@ + @PI_Y@ + (row ? 0 : @LOGO_Y@), ph_ = row ? @PIC_H@ : @LOGO_H@;
     b_sprt(@PV_SX@ + @PI_X@ + @PIC_W@, y, @PIC1_X@ & 63, @PIC1_Y@ & 255, @PIC_W@, ph_, 0);
     b_mode(TP(@PIC1_X@, @PIC1_Y@, 2, 0));
     b_sprt(@PV_SX@ + @PI_X@, y, @PIC0_X@ & 63, @PIC0_Y@ & 255, @PIC_W@, ph_, 0);
     b_mode(TP(@PIC0_X@, @PIC0_Y@, 2, 0));
-  } else if (row == 2) {                  /* MUSIC's CD (8 bpp): top and bottom halves, each with its own CLUT */
+  } else {                                /* MUSIC's CD (8 bpp): top and bottom halves, each with its own CLUT */
     b_sprt(@PV_SX@ + @PI_X@, @PV_SY@ + @PI_Y@ + @CD_H@, (@PIC0_X@ & 63) * 2, (@PIC0_Y@ + @CD_H@) & 255, 2 * @PIC_W@, @PIC_H@ - @CD_H@, CLUT(@CDX@, @CDY@ + 1));
     b_sprt(@PV_SX@ + @PI_X@, @PV_SY@ + @PI_Y@, (@PIC0_X@ & 63) * 2, @PIC0_Y@ & 255, 2 * @PIC_W@, @CD_H@, CLUT(@CDX@, @CDY@));
     b_mode(TP(@PIC0_X@, @PIC0_Y@, 1, 0));
@@ -9952,15 +10147,15 @@ static void b_clut(const BHdr *h, u32 sat, u32 k)                    /* the CD's
   static s16 r[4] = {@CDX@, @CDY@, 256, 2};
   load_image((void *)r, BUF + h->cd + 1024 * (32 * sat + k));
 }
-static void b_pic(const BHdr *h, u32 row, u32 ver, u32 sat, u32 ene, u32 k)  /* upload the highlighted row's picture */
+static void b_pic(const BHdr *h, u32 row, u32 ver, u32 sub, u32 sat, u32 ene, u32 k)  /* upload the highlighted row's picture */
 {                                                                             /* and help text */
   const BLoad *l = (const BLoad *)(BUF + h->load) + h->nload - @NHELP@ + 2 * row;
   load_image((void *)l, BUF + l->off); load_image((void *)(l + 1), BUF + l[1].off);
   l = (const BLoad *)(BUF + h->load) + h->nload - @NHELP@ - h->npic;
-  if (row == 1) return;                                              /* SUBTITLES: no picture */
-  l += row == 3 ? 2 * ene : row == 2 ? 4 + sat : 6 + 2 * ver;
+  l += row == 3 ? 2 * ene : row == 2 ? 4 + sat : row == 1 ? 8 + 2 * h->z : 6 + 2 * ver;   /* (h->z: the JP logo too) */
   load_image((void *)l, BUF + l->off);
   if (row != 2) load_image((void *)(l + 1), BUF + l[1].off); else b_clut(h, sat, k);
+  if (row == 1 && sub) { load_image((void *)(l + 2), BUF + l[2].off); load_image((void *)(l + 3), BUF + l[3].off); }   /* ON */
 }
 /* The title objects' init ends here for every record (the title runs with DEMO.BIN loaded).
    README item 15: the US title deletes title record 3 (the logo's subtitle, an empty frame on the US disc; the JP title
@@ -9984,17 +10179,17 @@ void boot_screen(void)
   for (k = 0; k < h->nload - h->npic - @NHELP@; k++) load_image((void *)((const BLoad *)(BUF + h->load) + k), BUF + ((const BLoad *)(BUF + h->load) + k)->off);
   if (!h->z) ver = 0;                                                /* without the JP discs: ENGLISH, locked */
   if (!h->z || !ver || sub > 1) sub = 0;                             /* SUBTITLES only with JAPANESE */
-  b_pic(h, row, ver, sat, ene, ck);
+  b_pic(h, row, ver, sub, sat, ene, ck);
   for (n = 0; ; n++) {
     u32 key = PAD_NEW;
     if (n >= @WAIT@ && (key & 0x800)) break;                          /* Start only */
     if (key & (0x1000 | 0x4000)) {                                     /* Up / Down (wrapping) */
-      row = (row + (key & 0x1000 ? 3 : 1)) & 3; b_pic(h, row, ver, sat, ene, ck); sound_centered(@S_ROW@, 0); ph = 0;
+      row = (row + (key & 0x1000 ? 3 : 1)) & 3; b_pic(h, row, ver, sub, sat, ene, ck); sound_centered(@S_ROW@, 0); ph = 0;
     } else if (key & (0x8000 | 0x2000)) {                              /* Left / Right */
       if ((row == 1 && !(h->z && ver)) || (row == 0 && !h->z)) sound_centered(@S_LOCK@, 0);   /* locked: VERSION without */
       else {                                                           /* JP discs, SUBTITLES unless JAPANESE */
         if (row == 0) { ver ^= 1; if (!ver) sub = 0; } else if (row == 1) sub ^= 1; else if (row == 2) sat ^= 1; else ene ^= 1;
-        b_pic(h, row, ver, sat, ene, ck); sound_centered(@S_VAL@, 0);
+        b_pic(h, row, ver, sub, sat, ene, ck); sound_centered(@S_VAL@, 0);
       }
       ph = 0;
     }
