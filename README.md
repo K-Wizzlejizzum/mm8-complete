@@ -2,6 +2,8 @@
 
 A fan project that turns **Mega Man 8 (USA, PlayStation, SLUS-00453)** into the most complete edition of the game.
 
+Made with AI assistance; see [Disclaimers](#disclaimers).
+
 ## Roadmap
 
 ### Initial Release (Saturn Content Added)
